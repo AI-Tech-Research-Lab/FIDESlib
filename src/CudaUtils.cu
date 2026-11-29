@@ -4,9 +4,11 @@
 
 #include "CudaUtils.cuh"
 #include <cassert>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <list>
+#include <mutex>
 #include <new>
 #include <set>
 #include <string>
@@ -62,6 +64,22 @@ struct LifetimeEntry {
 } // namespace
 
 std::map<std::string, LifetimeEntry> lifetimes_map;
+// Objects are created and destroyed from several host threads (e.g. Python threads preparing
+// plaintexts), so the registry is serialized while tracking is on.
+std::mutex lifetimes_lock;
+
+bool CudaNvtxLifetimesEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("FIDESLIB_NVTX_LIFETIMES");
+        if (value == nullptr)
+            return false;
+        std::string v(value);
+        for (auto& c : v)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v == "1" || v == "true" || v == "on" || v == "yes";
+    }();
+    return enabled;
+}
 
 std::string CudaNvtxFormatBytes(uint64_t bytes) {
     const double KB = 1024.0;
@@ -139,7 +157,8 @@ void CudaNvtxStart(const std::string msg, NVTX_CATEGORIES cat, int val) {
 
         nvtxDomainRangePushEx_impl_init_v3(D, reinterpret_cast<const nvtxEventAttributes_t*>(&attr));
         // nvtxRangePushEx(reinterpret_cast<const nvtxEventAttributes_t*>(&attr));
-    } else if (cat == LIFETIME) {
+    } else if (cat == LIFETIME && CudaNvtxLifetimesEnabled()) {
+        std::lock_guard<std::mutex> lock(lifetimes_lock);
         auto& entry = lifetimes_map[msg];
         entry.count += 1;
         NvtxLifetimeRender(msg, entry.count);
@@ -150,7 +169,8 @@ void CudaNvtxStart(const std::string msg, NVTX_CATEGORIES cat, int val) {
 void CudaNvtxStop(const std::string msg, NVTX_CATEGORIES cat) {
     if (cat == FUNCTION) {
         nvtxDomainRangePop(D);
-    } else if (cat == LIFETIME) {
+    } else if (cat == LIFETIME && CudaNvtxLifetimesEnabled()) {
+        std::lock_guard<std::mutex> lock(lifetimes_lock);
         auto it = lifetimes_map.find(msg);
         if (it == lifetimes_map.end()) {
             return;
@@ -166,6 +186,9 @@ void CudaNvtxStop(const std::string msg, NVTX_CATEGORIES cat) {
 }
 
 void CudaNvtxLifetimeRegisterBytes(const std::string& msg, const void* obj, const NvtxLifetimeBytesProvider& getter, const std::string& component) {
+    if (!CudaNvtxLifetimesEnabled())
+        return;
+    std::lock_guard<std::mutex> lock(lifetimes_lock);
     auto& entry = lifetimes_map[msg];
     entry.objects[component][obj] = getter;
     if (entry.range) {
@@ -174,6 +197,9 @@ void CudaNvtxLifetimeRegisterBytes(const std::string& msg, const void* obj, cons
 }
 
 void CudaNvtxLifetimeUnregisterBytes(const std::string& msg, const void* obj, const std::string& component) {
+    if (!CudaNvtxLifetimesEnabled())
+        return;
+    std::lock_guard<std::mutex> lock(lifetimes_lock);
     auto it = lifetimes_map.find(msg);
     if (it == lifetimes_map.end()) {
         return;
@@ -193,6 +219,9 @@ void CudaNvtxLifetimeUnregisterBytes(const std::string& msg, const void* obj, co
 }
 
 void CudaNvtxLifetimeRefresh(const std::string& msg) {
+    if (!CudaNvtxLifetimesEnabled())
+        return;
+    std::lock_guard<std::mutex> lock(lifetimes_lock);
     auto it = lifetimes_map.find(msg);
     if (it != lifetimes_map.end() && it->second.range) {
         NvtxLifetimeRender(msg, it->second.count);
@@ -260,6 +289,8 @@ void NvtxPoolRender(int device, int chunkBytes) {
 }
 
 void NvtxPoolRecordSlab(int device, int chunkBytes, uint64_t slabBytes) {
+    if (!CudaNvtxLifetimesEnabled())
+        return;
     std::lock_guard<std::mutex> lock(pool_lifetimes_lock);
     pool_devices.insert(device);
     auto& info = pool_lifetimes[device][chunkBytes];
@@ -269,6 +300,8 @@ void NvtxPoolRecordSlab(int device, int chunkBytes, uint64_t slabBytes) {
 }
 
 void NvtxPoolReleaseSlab(int device, int chunkBytes, uint64_t slabBytes) {
+    if (!CudaNvtxLifetimesEnabled())
+        return;
     std::lock_guard<std::mutex> lock(pool_lifetimes_lock);
     auto& info = pool_lifetimes[device][chunkBytes];
     info.chunks -= slabBytes / chunkBytes;

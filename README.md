@@ -61,6 +61,22 @@ context alive and frees its GPU memory before the context is torn down.
 See [the 2.2.0 fork integration report](docs/upstream-2.2.0-integration.md) for the
 new upstream features, overlap decisions, retained extensions and verification.
 
+## NVTX memory timelines
+
+FIDESlib annotates its functions with NVTX ranges for Nsight Systems. It can also draw memory
+timelines: one row per object kind (`N x Plaintext - X.XX MB`, ciphertexts, keys, the context)
+and a `FIDESlibPool` row for the memory pool. Building these timelines costs host time
+proportional to the number of live objects, on every creation, destruction and resize, even
+without a profiler attached. They are therefore off by default. Turn them on for a profiling run
+by setting the variable before the process starts:
+
+```bash
+FIDESLIB_NVTX_LIFETIMES=1 nsys profile --trace=cuda,nvtx ./my_program
+```
+
+`1`, `true`, `on` and `yes` (any case) enable them. Function ranges and the cache counters
+(`Get*CacheResidentBytes`, device object counts) work the same in both modes.
+
 ## Ciphertext offloading
 
 When you are holding more ciphertexts than comfortably fit in GPU memory, or simply want to

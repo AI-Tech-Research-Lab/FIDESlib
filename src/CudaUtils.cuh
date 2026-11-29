@@ -33,6 +33,16 @@ void CudaNvtxStop(const std::string msg = "", NVTX_CATEGORIES cat = FUNCTION);
 // Re-rendering is deduplicated: the range is only (re)emitted when the live count or the
 // aggregate byte total actually changed, so size-change notifications that end up not altering
 // the value (e.g. an aux poly that reallocates to the same size) do not churn the timeline.
+//
+// Lifetime tracking is off by default: every registration, release and size change re-sums the
+// footprint of all live objects of its label, which costs host time proportional to the number of
+// resident objects even when no profiler is attached. Set FIDESLIB_NVTX_LIFETIMES=1 (or true, on,
+// yes) before the process starts to turn it on for memory profiling in Nsight Systems. The
+// environment is read once, at the first query. With it off, the LIFETIME ranges below (objects
+// and the FIDESlibPool memory-pool row) are not emitted, and the registry calls return at once
+// without querying getters. FUNCTION ranges and the caches' resident-byte counters are unaffected.
+bool CudaNvtxLifetimesEnabled();
+
 using NvtxLifetimeBytesProvider = std::function<uint64_t()>;
 void CudaNvtxLifetimeRegisterBytes(const std::string& msg, const void* obj, const NvtxLifetimeBytesProvider& getter, const std::string& component = "");
 void CudaNvtxLifetimeUnregisterBytes(const std::string& msg, const void* obj, const std::string& component = "");

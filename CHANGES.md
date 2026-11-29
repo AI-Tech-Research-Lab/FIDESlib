@@ -6,6 +6,20 @@ work it accumulated since the previous release, **FIDESlib 2.1.3**. It closes
 issues #11, #15, #29, #32, #33 and #42, and supersedes pull requests #18, #45
 and #46.
 
+## Fork: opt-in NVTX memory timelines (unreleased)
+
+- **NVTX lifetime tracking is off by default.** The memory timelines (`N x Label - X.XX MB` per
+  object kind, the `Context` breakdown and the `FIDESlibPool` row) are drawn only when
+  `FIDESLIB_NVTX_LIFETIMES` is `1`, `true`, `on` or `yes` at startup (read once, at the first
+  query; `CudaNvtxLifetimesEnabled()` reports it). Tracking re-summed the footprint of every live
+  object of a kind on each creation, destruction and resize, even without Nsight attached:
+  loading and releasing 32 Kumo-S plaintexts took 31.7 ms with 424 plaintexts resident and
+  75.7 ms with 2,183, against 17.8 ms for both with tracking suppressed. With it off, the
+  registry calls return before touching the registry, querying memory getters or formatting
+  ranges. NVTX function ranges and the cache resident-byte counters are unchanged.
+- With tracking on, the lifetime registry is now guarded by a mutex: objects created and
+  destroyed from several host threads no longer race on it.
+
 ## Fork: GPU plaintext encoding (unreleased)
 
 - **`SetGPUPlaintextEncoding(bool)` / `GetGPUPlaintextEncoding()`** (default on) — with it on

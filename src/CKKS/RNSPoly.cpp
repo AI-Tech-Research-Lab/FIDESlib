@@ -392,6 +392,19 @@ void RNSPoly::sync() {
     }
 }
 
+void RNSPoly::waitLimbStreams() {
+    int current;
+    cudaGetDevice(&current);
+    for (auto& i : GPU) {
+        cudaSetDevice(i.device);
+        for (auto& j : i.limb)
+            i.s.wait(STREAM(j));
+        for (auto& j : i.SPECIALlimb)
+            i.s.wait(STREAM(j));
+    }
+    cudaSetDevice(current);
+}
+
 void RNSPoly::rescale(int slots) {
     //    assert(GPU.size() == 1 && "Rescale Multi-GPU not implemented.");
     if (GPU.size() == 1) {

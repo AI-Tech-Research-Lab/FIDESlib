@@ -6,6 +6,20 @@ work it accumulated since the previous release, **FIDESlib 2.1.3**. It closes
 issues #11, #15, #29, #32, #33 and #42, and supersedes pull requests #18, #45
 and #46.
 
+## Fork: device ciphertext copies without host waits (unreleased)
+
+- **`CopyDeviceCiphertext` no longer blocks the host.** Every api `EvalXxx` and `Clone()` copies
+  the source ciphertext on the GPU, and the copy used to call `RNSPoly::sync()` on both components
+  first: one `cudaStreamSynchronize` per limb stream and per partition stream, about 59 per copy.
+  The new `RNSPoly::waitLimbStreams()` orders each partition's main stream after the work pending
+  on its limb and special-limb streams with events instead, so the copy still reads finished
+  values and the host keeps enqueueing. A chain of plaintext multiplications, rotations and
+  additions at N = 2^16 (one H100 NVL) went from 880 µs to 716 µs per step, the same as with no
+  ordering at all.
+- New `AsyncCiphertextCopyTests` chain operations without synchronizing until the end, also with
+  the source written to or released right after the copy is enqueued, and check values, level and
+  noise scale degree on one or several GPUs.
+
 ## Fork: opt-in NVTX memory timelines (unreleased)
 
 - **NVTX lifetime tracking is off by default.** The memory timelines (`N x Label - X.XX MB` per

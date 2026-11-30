@@ -65,6 +65,11 @@ class RNSPoly {
 
     void sync();
 
+    /** Order each partition's main stream after the work pending on its limb and special-limb
+     * streams. Unlike sync(), the host does not wait: work enqueued on the main streams afterwards
+     * runs after that work. */
+    void waitLimbStreams();
+
     void freeSpecialLimbs();
 
     template <ALGO algo = ALGO_SHOUP> void NTT(int batch, bool sync);

@@ -7,12 +7,14 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <execinfo.h>
 #include <list>
 #include <mutex>
 #include <new>
 #include <set>
 #include <string>
 #include <utility>
+#include <unistd.h>
 
 #include "nvtx3/nvtx3.hpp"
 #include <iostream>
@@ -25,6 +27,30 @@
 
 namespace FIDESlib {
 extern std::vector<cudaDeviceProp> GPUprop;
+
+[[noreturn]] void ReportCudaFailure(cudaError_t error, const char* file, int line, bool printBacktrace) {
+    std::fprintf(stderr, "Cuda failure %s:%d: '%s'\n", file, line, cudaGetErrorString(error));
+    std::fflush(stderr);
+    if (printBacktrace) {
+        void* frames[10];
+        const int count = backtrace(frames, 10);
+        backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    }
+    breakpoint();
+
+    // CUDA errors can be sticky. Static destructors could call CUDA again and re-enter here.
+    std::fflush(stdout);
+    std::_Exit(EXIT_FAILURE);
+}
+
+void CheckCudaSynchronization(cudaError_t result, const char* file, int line) {
+    if (result != cudaSuccess && result != cudaErrorPeerAccessAlreadyEnabled)
+        ReportCudaFailure(result, file, line);
+
+    const cudaError_t lastError = cudaGetLastError();
+    if (lastError != cudaSuccess && lastError != cudaErrorPeerAccessAlreadyEnabled)
+        ReportCudaFailure(lastError, file, line);
+}
 
 struct my_domain {
     static constexpr char const* name{ "FIDESlib" };
@@ -41,6 +67,46 @@ struct memory_pool_domain {
 nvtx3::domain const& D_pool = nvtx3::domain::get<memory_pool_domain>();
 
 namespace {
+bool EnvFlagEnabled(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr)
+        return false;
+    std::string v(value);
+    for (auto& c : v)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+bool SlabPoolDisabled() {
+    // Keep the allocation and free paths paired for the lifetime of the process.
+    static const bool disabled = EnvFlagEnabled("FIDESLIB_DISABLE_SLAB_POOL");
+    return disabled;
+}
+
+void CheckAllocatorCuda(cudaError_t result, const char* operation) {
+    if (result != cudaSuccess) {
+        std::fprintf(stderr, "%s: %s\n", operation, cudaGetErrorString(result));
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+void SelectAllocatorStreamDevice(int device, cudaStream_t stream) {
+    if (stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread) {
+        // Implicit streams are resolved on the calling thread's current device.
+        CheckAllocatorCuda(cudaSetDevice(device), "cudaSetDevice");
+        return;
+    }
+#if CUDART_VERSION >= 12080
+    int streamDevice;
+    CheckAllocatorCuda(cudaStreamGetDevice(stream, &streamDevice), "cudaStreamGetDevice");
+    if (streamDevice != device) {
+        std::fprintf(stderr, "GPU allocator received a stream on device %d for device %d\n", streamDevice, device);
+        std::exit(EXIT_FAILURE);
+    }
+#endif
+    // CUDA uses an explicit stream's device for stream-ordered allocation.
+}
+
 // A LIFETIME range aggregates every live object of one label: the entry keeps the number of
 // live objects and, per named component, per-object getters returning their current memory
 // footprint (in bytes), so the range message can render both the live count and the aggregate
@@ -69,15 +135,7 @@ std::map<std::string, LifetimeEntry> lifetimes_map;
 std::mutex lifetimes_lock;
 
 bool CudaNvtxLifetimesEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("FIDESLIB_NVTX_LIFETIMES");
-        if (value == nullptr)
-            return false;
-        std::string v(value);
-        for (auto& c : v)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return v == "1" || v == "true" || v == "on" || v == "yes";
-    }();
+    static const bool enabled = EnvFlagEnabled("FIDESLIB_NVTX_LIFETIMES");
     return enabled;
 }
 
@@ -461,14 +519,17 @@ constexpr int POOL_SIZE = 37;
 cudaStream_t stream_pool[MAXG][POOL_SIZE];
 
 bool initPool() {
+    int current;
+    CheckAllocatorCuda(cudaGetDevice(&current), "cudaGetDevice");
     int devs;
-    cudaGetDeviceCount(&devs);
+    CheckAllocatorCuda(cudaGetDeviceCount(&devs), "cudaGetDeviceCount");
     for (int j = 0; j < devs; j++) {
         cudaSetDevice(j);
         for (int i = 0; i < POOL_SIZE; ++i) {
             cudaStreamCreateWithFlags(&stream_pool[j][i], 0);
         }
     }
+    CheckAllocatorCuda(cudaSetDevice(current), "cudaSetDevice");
     return true;
 }
 
@@ -618,6 +679,11 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
         cache = true;
         MBs = bytes / 1024;
     }
+    if (SlabPoolDisabled()) {
+        SelectAllocatorStreamDevice(device, stream);
+        CheckAllocatorCuda(cudaMallocAsync(&ptr, bytes, stream), "cudaMallocAsync");
+        return ptr;
+    }
 #if MEMPOOL
     if (cache && (bytes & (bytes - 1)) == 0) {
         std::vector<void*>& free_limb = size_to_memory[device][bytes];
@@ -672,6 +738,13 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
 thread_local bool gpufree_presynced = false;
 
 void GPUfree(void* ptr, int device, int bytes, cudaStream_t stream, bool cache) {
+    if (SlabPoolDisabled()) {
+        if (ptr != nullptr) {
+            SelectAllocatorStreamDevice(device, stream);
+            CheckAllocatorCuda(cudaFreeAsync(ptr, stream), "cudaFreeAsync");
+        }
+        return;
+    }
 
     if (bytes < 64 * 1024) {
         int next_pow2 = 1024;
@@ -709,6 +782,14 @@ void GPUfree(void* ptr, int device, int bytes, cudaStream_t stream, bool cache) 
 }
 
 void GPUtrim(int device) {
+    if (SlabPoolDisabled()) {
+        CheckAllocatorCuda(cudaSetDevice(device), "cudaSetDevice");
+        CheckAllocatorCuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+        cudaMemPool_t pool;
+        CheckAllocatorCuda(cudaDeviceGetMemPool(&pool, device), "cudaDeviceGetMemPool");
+        CheckAllocatorCuda(cudaMemPoolTrimTo(pool, 0), "cudaMemPoolTrimTo");
+        return;
+    }
     cudaSetDevice(device);
     if (s[device].ptr() == nullptr) {
         s[device].init();
@@ -796,6 +877,8 @@ void GPUtrim(int device) {
 }
 
 std::vector<GPUPoolBucketStats> GPUmemoryPoolStats(int device) {
+    if (SlabPoolDisabled())
+        return {};
     cudaSetDevice(device);
     if (s[device].ptr() != nullptr)
         cudaStreamSynchronize(s[device].ptr());

@@ -7,7 +7,7 @@
 
 #include <cuda.h>
 #include <driver_types.h>
-#include <execinfo.h>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -77,48 +77,17 @@ void CudaHostSync();
 inline void breakpoint() {
 }
 
-// TODO: Remove the cudart unloading.
-#define CudaCheckErrorMod                                                                    \
-    do {                                                                                     \
-        cudaDeviceSynchronize();                                                             \
-        cudaError_t e = cudaGetLastError();                                                  \
-        if (e == cudaErrorCudartUnloading) {                                                 \
-            exit(0);                                                                         \
-        } else if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {             \
-                                                                                             \
-            printf("Cuda failure %s:%d: '%s'\n", __FILE__, __LINE__, cudaGetErrorString(e)); \
-            FIDESlib::breakpoint();                                                          \
-            exit(0);                                                                         \
-        }                                                                                    \
-    } while (0)
+[[noreturn]] void ReportCudaFailure(cudaError_t error, const char* file, int line, bool printBacktrace = false);
+void CheckCudaSynchronization(cudaError_t result, const char* file, int line);
 
-#define CudaCheckErrorModMGPU                                                                \
-    do {                                                                                     \
-        cudaStreamSynchronize(0);                                                            \
-        cudaError_t e = cudaGetLastError();                                                  \
-        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {                    \
-            printf("Cuda failure %s:%d: '%s'\n", __FILE__, __LINE__, cudaGetErrorString(e)); \
-            FIDESlib::breakpoint();                                                          \
-            exit(0);                                                                         \
-        }                                                                                    \
-    } while (0)
+#define CudaCheckErrorMod FIDESlib::CheckCudaSynchronization(cudaDeviceSynchronize(), __FILE__, __LINE__)
+#define CudaCheckErrorModMGPU FIDESlib::CheckCudaSynchronization(cudaStreamSynchronize(0), __FILE__, __LINE__)
 
-// TODO: FIX THE CUDARTUNLOADING ERROR, IT HAPPENS WHEN THE LIBRARY IS BEING UNLOADED, CAN BE IGNORED FOR NOW
-#define CudaCheckErrorModNoSync                                                                                          \
-    do {                                                                                                                 \
-        /*cudaDeviceSynchronize();*/                                                                                     \
-        cudaError_t e = cudaGetLastError();                                                                              \
-        if (e == cudaErrorCudartUnloading) {                                                                             \
-            exit(0);                                                                                                     \
-        } else if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled && e != cudaErrorGraphExecUpdateFailure) { \
-            void* array[10];                                                                                             \
-            size_t size;                                                                                                 \
-            size = backtrace(array, 10);                                                                                 \
-            backtrace_symbols_fd(array, size, STDERR_FILENO);                                                            \
-            printf("Cuda failure %s:%d: '%s'\n", __FILE__, __LINE__, cudaGetErrorString(e));                             \
-            FIDESlib::breakpoint();                                                                                      \
-            exit(0);                                                                                                     \
-        }                                                                                                                \
+#define CudaCheckErrorModNoSync                                                                                                     \
+    do {                                                                                                                            \
+        const cudaError_t error = cudaGetLastError();                                                                                \
+        if (error != cudaSuccess && error != cudaErrorPeerAccessAlreadyEnabled && error != cudaErrorGraphExecUpdateFailure)         \
+            FIDESlib::ReportCudaFailure(error, __FILE__, __LINE__, true);                                                            \
     } while (0)
 
 #define NCCLCHECK(cmd)                                                                              \
@@ -179,20 +148,15 @@ class Stream {
 
 template <bool capture> void run_in_graph(cudaGraphExec_t& exec, Stream& s, std::function<void()> run);
 
-/// Allocate from / return to the process-local caching pool. `device` is the CUDA device
-/// ordinal, and it selects the pool: the free lists, their slabs and the pool's own stream and
-/// event are all per physical device. Passing anything else -- a logical index into a context's
-/// GPUid list, say -- both strands the chunk in the wrong pool and lets a later allocation on
-/// that ordinal be served memory that lives on another device.
+/// Allocate and free GPU memory, using FIDESlib's slab pool by default. With
+/// FIDESLIB_DISABLE_SLAB_POOL set, CUDA orders the allocation and free on `stream`.
+/// `device` is the physical CUDA ordinal that owns the stream. Callers must order
+/// the freeing stream after all uses of the allocation.
 void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache = false);
 void GPUfree(void* ptr, int device, int bytes, cudaStream_t stream, bool cache = false);
 
-/// @brief Release every buffer currently sitting in GPUalloc/GPUfree's process-local
-/// caching pool for device `id` back to the CUDA driver. GPUfree never does this on its
-/// own (buffers are kept around for cheap reuse), so a caller that actually wants VRAM
-/// back after freeing a batch of large objects (e.g. offloaded ciphertexts) must call
-/// this explicitly. Synchronous: blocks until the device's internal stream drains before
-/// freeing, so avoid calling it on a hot path.
+/// Release unused slabs to the CUDA driver and trim its default pool on this device.
+/// With the slab pool disabled, synchronize the device and trim its current CUDA pool.
 void GPUtrim(int device);
 
 struct GPUPoolBucketStats {
@@ -204,7 +168,7 @@ struct GPUPoolBucketStats {
     size_t liveChunks;
 };
 
-/// Synchronous diagnostic snapshot of FIDESlib's process-local caching allocator.
+/// Synchronous diagnostic snapshot of FIDESlib's slab pool, or empty when disabled.
 /// Intended for profiling only; it does not allocate, free, or trim any buffer.
 std::vector<GPUPoolBucketStats> GPUmemoryPoolStats(int device);
 

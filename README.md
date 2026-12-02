@@ -1,3 +1,122 @@
+# Fork modifications
+
+This fork is based on FIDESlib `v2.2.0`.
+
+- [**Functional bootstrapping**](#functional-bootstrapping) evaluates smooth functions during
+  a GPU refresh and can share one refresh across several functions.
+- [**Encrypted sums**](#encrypted-sums) adds OpenFHE's `EvalSum`, `EvalSumRows` and
+  `EvalSumCols` to the GPU backend.
+- [**Plaintext encoding and ciphertext copies**](#plaintext-encoding-and-ciphertext-copies)
+  moves per-limb encoding work to the GPU by default and orders device copies without host waits.
+- [**VRAM budgets and offload**](#vram-budgets-and-offload) adds host offload, on-demand reload
+  and separate budgets for ciphertexts, plaintexts, rotation keys and bootstrap matrices.
+- [**GPU allocation and profiling**](#gpu-allocation-and-profiling) adds explicit pool trimming,
+  a switch to use CUDA's allocator directly, an auxiliary polynomial cache limit and opt-in NVTX
+  memory timelines.
+- [**Multi-GPU changes**](#multi-gpu-changes) defaults to NCCL and fixes device indexing,
+  buffer lifetimes and sparse-bootstrap handling.
+- [**CUDA error handling**](#cuda-error-handling) reports fatal CUDA errors to stderr and exits
+  with a nonzero status.
+- [**Build and installation**](#build-and-installation) installs into the checkout by default,
+  provisions patched OpenFHE on demand and supports use as a CMake subproject.
+
+## Functional bootstrapping
+
+Fourier-extension functional bootstrapping (FE-FBT) refreshes a CKKS ciphertext and evaluates
+a smooth function such as sigmoid, exp or GELU on its slots. Use `EvalFEFuncBootstrap` for one
+function, or `EvalFEFuncBootstrapPrecompute` and `EvalFEFuncBootstrapWithPrecomp` to reuse a
+`SeriesPowers` handle for several functions. Use `FHECKKSRNS::GetFEFBTDepth` to size the context.
+FE-FBT requires `FirstModSize = ScalingModSize + 1`.
+
+Standard bootstrapping and FE-FBT can share a context and slot count. Before `LoadContext()`,
+call `EvalBootstrapSetup` and `EvalFEFuncBootstrapSetup`, then generate keys with
+`EvalBootstrapKeyGen`. Each mode can use its own level budget and transform dimensions. On the
+GPU, `SeriesPowers` holds its reusable powers in VRAM until the handle is destroyed, outside the
+ciphertext cache budget.
+
+See the [FE-FBT guide](docs/fe-functional-bootstrapping.md) and the [runnable example](examples/fe-functional-bootstrap).
+
+## Encrypted sums
+
+`EvalSum`, `EvalSumRows` and `EvalSumCols` follow OpenFHE's slot and matrix reduction
+semantics. Generate keys with the matching `EvalSum*KeyGen` methods before `LoadContext()`.
+The context stores the keys, so the evaluation methods take no key map. The second argument to
+`EvalSumRows` is the row width in slots, and `EvalSumCols` consumes one level.
+See the [API declarations](api/CryptoContext.hpp).
+
+## Plaintext encoding and ciphertext copies
+
+New packed plaintexts in a GPU context finish CKKS encoding on the GPU by default.
+The host performs the shared IFFT, scaling and rounding. The GPU performs per-prime reduction
+and the NTT. Code that reads the OpenFHE object in `PlaintextImpl::cpu` directly should call
+`EnsureCpuEncoding()` first. Use `SetGPUPlaintextEncoding(false)` to select CPU encoding for new
+plaintexts. See the [API declarations](api/CryptoContext.hpp).
+
+GPU ciphertext copies, including those used by `Clone()` and out-of-place evaluations, use
+CUDA events to wait for pending writes on the device while the host continues submitting work.
+See the [changelog](CHANGES.md).
+
+## VRAM budgets and offload
+
+Use `SetCiphertextCache`, `SetPlaintextCache`, `SetRotationKeyCache` and `SetBootstrapCache`
+to set soft budgets in bytes. The default `SIZE_MAX` is unlimited. Configure finite rotation-key
+and bootstrap budgets before `LoadContext()` so FIDESlib keeps host snapshots for reload.
+The active working set and pinned objects can exceed a budget temporarily. The
+`Get*CacheResidentBytes()` accessors report current residency.
+
+`ct->Offload()` moves an ordinary-basis ciphertext's limbs to host RAM while preserving its GPU
+handle. `ct->Reload()` restores it bit exactly. Set `params.SetCiphertextAutoload(true)` to reload
+explicitly offloaded ciphertexts on use. Call `cc->TrimGPUMemoryPool()` after offloading a batch
+to release unused VRAM back to the driver. See the [offload example](examples/offload) and the
+[cache API](api/CryptoContext.hpp).
+
+## GPU allocation and profiling
+
+FIDESlib uses a slab pool by default. To bypass it for every context in the process, start the
+application with:
+
+```bash
+FIDESLIB_DISABLE_SLAB_POOL=1 ./my_program
+```
+
+In this mode, FIDESlib allocates and frees memory on the calling CUDA streams, slab statistics
+are empty, and `TrimGPUMemoryPool()` synchronizes each context device and trims its current
+CUDA pool. Set `FIDESLIB_AUX_POLY_CACHE_LIMIT` to cap the number of whole auxiliary polynomials
+kept per context. Use `0` to keep none.
+
+NVTX memory timelines are off by default. Enable them to see memory by object type and, with
+slab allocation, slab-pool usage in Nsight Systems:
+
+```bash
+FIDESLIB_NVTX_LIFETIMES=1 nsys profile --trace=cuda,nvtx ./my_program
+```
+
+Both switches accept `1`, `true`, `on` and `yes`, case-insensitively.
+
+## Multi-GPU changes
+
+NCCL is the default transport. The fork allows individual devices in a multi-GPU context to
+own zero special primes, indexes allocator state by CUDA device ordinal, and fixes
+synchronization and teardown for shared buffers and sparse bootstrapping. Select devices in
+the test suite with `fideslib-test --devices=0,2`. See the
+[integration notes](docs/upstream-2.2.0-integration.md).
+
+## CUDA error handling
+
+When a CUDA check reports `Cuda failure`, it writes the source location and CUDA error message
+to stderr and terminates the process with `EXIT_FAILURE` (status `1` on Linux).
+The failure path skips shutdown callbacks and static destructors to avoid re-entering CUDA.
+
+## Build and installation
+
+`FIDESLIB_INSTALL_PREFIX` defaults to `install/` and `OPENFHE_INSTALL_PREFIX` to
+`deps/openfhe-install/`, both relative to the checkout. A normal CMake configure installs
+patched OpenFHE 1.6.1 when a compatible installation is missing. Set
+`FIDESLIB_INSTALL_OPENFHE=ON` to force a reinstall. The fork respects the parent project's
+compiler when included as a subproject and exposes the OpenFHE headers required by consumers.
+
+---
+
 <p align="center">
   <img src="https://github.com/CAPS-UMU/FIDESlib/blob/main/doxygen/FidesLogo.drawio.svg?raw=true" width="200">
 </p>
@@ -29,9 +148,6 @@ superseded pull requests).
 - Full CKKS implementation: Add, AddPt, AddScalar, Mult, MultPt, MultScalar, Square, Rotate, RotateHoisted, Bootstrap.
 - OpenFHE interoperability for FIXEDMANUAL, FIXEDAUTO, FLEXIBLEAUTO and FLEXIBLEAUTOEXT, with bit-exact CPU/GPU results.
 - Dense, sparse and SlotsToCoeffs-first bootstrapping, optionally iterative.
-- Fourier-extension functional bootstrapping (`EvalFEFuncBootstrap*`): refresh a ciphertext and
-  evaluate a smooth function (sigmoid, exp, GELU, ...) on it in one pass, optionally sharing one
-  refresh across several functions. See [docs/fe-functional-bootstrapping.md](docs/fe-functional-bootstrapping.md).
 - Real and complex CKKS slot encoding.
 - Sparse plaintext compression for low-slot-count plaintexts (bootstrap precomputation, large constants).
 - Hardware acceleration with NVIDIA CUDA.
@@ -41,78 +157,6 @@ superseded pull requests).
 - Sparse Secret Encapsulation support (bit-exact bootstrap).
 - Server→client ciphertext unload and serialization.
 - Many performance optimizations.
-- Ciphertext offloading: evict GPU-resident ciphertexts to host RAM and reclaim VRAM on demand.
-
-## Fork extensions
-
-This fork retains ciphertext offload/reload, explicit GPU-pool trimming and VRAM budgets
-for rotation keys, plaintexts, ciphertexts and bootstrap precomputations. Set the budgets
-with `SetRotationKeyCache`, `SetPlaintextCache`, `SetCiphertextCache` and
-`SetBootstrapCache`; the default `SIZE_MAX` keeps them unlimited. Set rotation-key and
-bootstrap budgets before `LoadContext()` to create reloadable host snapshots.
-Bootstrap snapshots use the same sparse plaintext compression as upstream 2.2.0.
-
-FE functional bootstrapping uses the same bootstrap matrices and rotation keys, so both budgets
-apply to it unchanged. The `SeriesPowers` handle returned by `EvalFEFuncBootstrapPrecompute`
-holds its powers in VRAM until it is destroyed: they bypass the ciphertext registry, so
-`SetCiphertextCache` does not count them and they cannot be offloaded. The handle keeps its
-context alive and frees its GPU memory before the context is torn down.
-
-See [the 2.2.0 fork integration report](docs/upstream-2.2.0-integration.md) for the
-new upstream features, overlap decisions, retained extensions and verification.
-
-## NVTX memory timelines
-
-FIDESlib annotates its functions with NVTX ranges for Nsight Systems. It can also draw memory
-timelines: one row per object kind (`N x Plaintext - X.XX MB`, ciphertexts, keys, the context)
-and a `FIDESlibPool` row for the memory pool. Building these timelines costs host time
-proportional to the number of live objects, on every creation, destruction and resize, even
-without a profiler attached. They are therefore off by default. Turn them on for a profiling run
-by setting the variable before the process starts:
-
-```bash
-FIDESLIB_NVTX_LIFETIMES=1 nsys profile --trace=cuda,nvtx ./my_program
-```
-
-`1`, `true`, `on` and `yes` (any case) enable them. Function ranges and the cache counters
-(`Get*CacheResidentBytes`, device object counts) work the same in both modes.
-
-## Ciphertext offloading
-
-When you are holding more ciphertexts than comfortably fit in GPU memory, or simply want to
-hand some VRAM back to the system before other GPU work, a GPU-resident ciphertext can be
-evicted to host RAM and brought back on demand:
-
-  - `ct->Offload()` — copy the ciphertext's limbs to host RAM and free its VRAM.
-  - `ct->IsOffloaded()` — whether the ciphertext is currently evicted.
-  - `ct->Reload()` — copy it back to the GPU. With `SetCiphertextAutoload(true)` this also
-    happens automatically the first time an offloaded ciphertext is used.
-  - `cc->TrimGPUMemoryPool()` — return the freed VRAM to the driver/OS.
-
-`Offload()`/`Reload()` are a bit-exact round trip: no decrypt, rescale or NTT is performed,
-so the ciphertext is numerically identical afterwards.
-
-`Offload()` on its own frees the limbs into FIDESlib's internal GPU memory pool so they can
-be cheaply reused by later operations; it does **not** return that memory to the OS, so
-`nvidia-smi` will not show a drop until you call `TrimGPUMemoryPool()`. If you only intend to
-reuse the memory for more FIDESlib work, no trim is needed — the pool recycles it for free.
-
-```cpp
-// Cache some ciphertexts we do not need on the GPU right now.
-std::vector<Ciphertext<DCRTPoly>> cached;
-for (int i = 0; i < n; ++i)
-    cached.push_back(cc->Encrypt(keys.publicKey, ptxt));
-
-for (auto& ct : cached)
-    ct->Offload();       // limbs -> host RAM, VRAM freed into the pool
-cc->TrimGPUMemoryPool(); // hand the freed VRAM back to the system
-
-// ... do other GPU work here ...
-
-auto sum = cc->EvalAdd(cached[0], cached[1]); // cached[*] auto-reload on use
-```
-
-See `examples/offload` for a complete, runnable program.
 
 ## Supported parameters
 
@@ -126,10 +170,6 @@ OpenFHE 1.6.1 for the following choices:
 - **Bootstrapping**: ModRaise-first (standard), SlotsToCoeffs-first (`EvalBootstrapStCFirst`) and
   iterative (`numIterations`); dense and sparse packing; level budgets such as `{5,4}`, `{3,3}` or
   `{1,1}`; FLEXIBLEAUTO, FLEXIBLEAUTOEXT, FIXEDAUTO and FIXEDMANUAL.
-- **FE functional bootstrapping** (`EvalFEFuncBootstrap`, `EvalFEFuncBootstrapPrecompute` +
-  `EvalFEFuncBootstrapWithPrecomp`, `FHECKKSRNS::GetFEFBTDepth`): the three secret distributions,
-  the four scaling techniques, REAL and COMPLEX data types, dense and sparse packing; requires
-  `FirstModSize = ScalingModSize + 1`.
 - **Operations** (immutable, in-place and `*Mutable` forms where applicable): Add, Sub, Negate,
   AddScalar / AddPt, Mult, MultScalar / MultPt, Square, Rotate, RotateHoisted, FastRotation and its
   extended-basis variant, Chebyshev series, AddMany, Accumulate / Broadcast, Rescale, SetLevel,
@@ -204,9 +244,9 @@ cmake --build build -j
 Ada-only build, or `-DFIDESLIB_ARCH=auto` to build only for the GPUs visible via `nvidia-smi`.
 
 FIDESlib needs a **patched OpenFHE 1.6.1** in order to access some internals needed for
-bit-exact interoperability. This fork installs it automatically when a compatible version
-is absent from `OPENFHE_INSTALL_PREFIX`. Set `FIDESLIB_INSTALL_OPENFHE=ON` to force a
-rebuild; leave it `OFF` (the default) to reuse a compatible installation. The patched install builds OpenFHE's **static** libraries, which
+bit-exact interoperability. This patched version can be installed automatically by setting
+`FIDESLIB_INSTALL_OPENFHE=ON` (default `OFF`); once installed, the flag can be turned off on
+subsequent FIDESlib builds. The patched install builds OpenFHE's **static** libraries, which
 FIDESlib links against.
 
 Three ways of obtaining the reference are available (via `FIDESLIB_OPENFHE_SOURCE`):
@@ -242,9 +282,9 @@ The following options can be used with CMake to configure the build. The default
 |-------------------------------|--------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------|
 | `FIDESLIB_ARCH`               | **"<all supported>"**, `auto`, string                  | Target GPU architectures. `auto` builds only for the GPUs visible via `nvidia-smi`; an explicit list (e.g. `89-real`) overrides. |
 | `CMAKE_BUILD_TYPE`            | **"Release"**, "Debug", "MinSizeRel", "RelWithDebInfo" | Select the compilation build type.                                                                                     |
-| `FIDESLIB_INSTALL_PREFIX`     | **"install"**,string                                | Select prefix path for the installation path of FIDESlib. Relative paths are resolved from the project root directory. |
-| `OPENFHE_INSTALL_PREFIX`      | **"deps/openfhe-install"**,string                                | Select prefix path for the installation path of OpenFHE. Relative paths are resolved from the project root directory.  |
-| `FIDESLIB_INSTALL_OPENFHE`    | ON / **OFF**                                           | Force rebuilding patched OpenFHE 1.6.1; a missing or incompatible version is installed automatically.                          |
+| `FIDESLIB_INSTALL_PREFIX`     | **"/usr/local"**,string                                | Select prefix path for the installation path of FIDESlib. Relative paths are resolved from the project root directory. |
+| `OPENFHE_INSTALL_PREFIX`      | **"/usr/local"**,string                                | Select prefix path for the installation path of OpenFHE. Relative paths are resolved from the project root directory.  |
+| `FIDESLIB_INSTALL_OPENFHE`    | ON / **OFF**                                           | Enable the automatic installation of the patched OpenFHE 1.6.1. Needed the first time.                          |
 | `FIDESLIB_OPENFHE_SOURCE`     | **"patch"**, "patch-minimal", "port"                  | How the auto-installer obtains OpenFHE (see the table above).                                                          |
 | `FIDESLIB_COMPILE_TESTS`      | **ON** / OFF                                           | Build the tests for verifying the functionality of the project.                                                        |
 | `FIDESLIB_COMPILE_BENCHMARKS` | **ON** / OFF                                           | Build the benchmarks executable.                                                                                       |
@@ -264,8 +304,8 @@ to build and run a FIDESlib client application and contains examples of usage of
 FIDESlib.
 
 > [!NOTE]
-> This fork defaults to repository-local installation prefixes (`install` and
-> `deps/openfhe-install`), including when consumed as a CMake subproject.
+> As the default installation prefix for FIDESlib is /usr/local you may need administrator privileges. Change this
+> using the previously mentioned configuration options.
 
 ## Usage
 

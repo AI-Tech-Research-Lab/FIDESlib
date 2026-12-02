@@ -123,13 +123,14 @@ LimbPartition::LimbPartition(ContextData& cc, const uint64_t& uid, int* level, c
 
 LimbPartition::~LimbPartition() {
     CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
-    cudaSetDevice(device);
-    /*
-        for (auto &i: limb) s.wait(STREAM(i));
-        for (auto &i: SPECIALlimb) s.wait(STREAM(i));
-        for (auto &i: DECOMPlimb) for (auto &j: i) s.wait(STREAM(j));
-        for (auto &i: DIGITlimb) for (auto &j: i) s.wait(STREAM(j));
-*/
+    freeLimbs();
+    freeSpecialLimbs();
+    for (auto& group : DECOMPlimb)
+        for (auto& l : group)
+            s.wait(STREAM(l));
+    for (auto& group : DIGITlimb)
+        for (auto& l : group)
+            s.wait(STREAM(l));
 
     limbptr.free(s);
     auxptr.free(s);
@@ -160,9 +161,6 @@ LimbPartition::~LimbPartition() {
             GPUfree(bufferDECOMPandDIGIT, device, 0, s.ptr());
         // cudaFreeAsync(bufferDECOMPandDIGIT, s.ptr());
     }
-    if (bufferSPECIAL)
-        GPUfree(bufferSPECIAL, device, 0, s.ptr());
-    // cudaFreeAsync(bufferSPECIAL, s.ptr());
     if (bufferAUXptrs)
         GPUfree(bufferAUXptrs, device, MAXP * sizeof(void*) * (4ul + 4 * std::max(cc.dnum, 1)), s.ptr(), false);
     // cudaFreeAsync(bufferAUXptrs, s.ptr());
@@ -181,8 +179,6 @@ LimbPartition::~LimbPartition() {
             GPUfree(bufferGATHER, device, 0, s.ptr());
         // cudaFreeAsync(bufferGATHER, s.ptr());
     }
-    freeLimbs();
-    SPECIALlimb.clear();
     DECOMPlimb.clear();
     DIGITlimb.clear();
 }

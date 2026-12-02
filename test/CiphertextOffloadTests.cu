@@ -8,8 +8,10 @@
 #include "CKKS/Context.cuh"
 #include "CKKS/openfhe-interface/RawCiphertext.cuh"
 #include "ParametrizedTest.cuh"
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <string_view>
 
 namespace FIDESlib::Testing {
 class CiphertextOffloadTest : public GeneralParametrizedTest {
@@ -342,5 +344,66 @@ TEST_P(CiphertextBulkOffloadTest, TrimReclaimsOffloadedVRAM) {
 }
 
 INSTANTIATE_TEST_SUITE_P(CiphertextBulkOffloadTests, CiphertextBulkOffloadTest, testing::Values(tparams64_17_flex));
+
+TEST(GPUMemoryPool, DirectTrimPreservesLiveAllocations) {
+    const char* mode = std::getenv("FIDESLIB_DISABLE_SLAB_POOL");
+    if (mode == nullptr || std::string_view(mode) != "1")
+        GTEST_SKIP() << "Run with FIDESLIB_DISABLE_SLAB_POOL=1";
+
+    const int device = ::devices.back();
+    ASSERT_EQ(cudaSetDevice(device), cudaSuccess);
+    cudaMemPool_t previous, pool;
+    ASSERT_EQ(cudaDeviceGetMemPool(&previous, device), cudaSuccess);
+    cudaMemPoolProps props{};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.location = { cudaMemLocationTypeDevice, device };
+    ASSERT_EQ(cudaMemPoolCreate(&pool, &props), cudaSuccess);
+    uint64_t threshold = UINT64_MAX;
+    ASSERT_EQ(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSetMemPool(device, pool), cudaSuccess);
+
+    cudaStream_t first, second;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&first, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&second, cudaStreamNonBlocking), cudaSuccess);
+    // Implicit streams must resolve on the requested device, even from a different one.
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    auto* live = static_cast<unsigned char*>(GPUmalloc(device, 1, nullptr));
+    cudaPointerAttributes attributes{};
+    ASSERT_EQ(cudaPointerGetAttributes(&attributes, live), cudaSuccess);
+    EXPECT_EQ(attributes.device, device);
+    ASSERT_EQ(cudaMemsetAsync(live, 0x5a, 1024, nullptr), cudaSuccess);
+
+    constexpr int bytes = 16 * 1024 * 1024;
+    void* a = GPUmalloc(device, bytes, first, true);
+    void* b = GPUmalloc(device, bytes, second, true);
+    ASSERT_EQ(cudaMemsetAsync(a, 0x12, bytes, first), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(b, 0x34, bytes, second), cudaSuccess);
+    EXPECT_TRUE(GPUmemoryPoolStats(device).empty());
+    GPUfree(nullptr, device, 0, first);
+    GPUfree(a, device, 0, first);
+    GPUfree(b, device, bytes, second, true);
+
+    GPUtrim(device);
+
+    uint64_t used;
+    ASSERT_EQ(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used), cudaSuccess);
+    EXPECT_GE(used, 1024u);
+    unsigned char value = 0;
+    ASSERT_EQ(cudaMemcpy(&value, live + 1023, sizeof(value), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(value, 0x5a);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    GPUfree(live, device, 1, nullptr);
+    GPUtrim(device);
+    ASSERT_EQ(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used), cudaSuccess);
+    EXPECT_EQ(used, 0u);
+    uint64_t reserved;
+    ASSERT_EQ(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved), cudaSuccess);
+    EXPECT_EQ(reserved, 0u);
+
+    ASSERT_EQ(cudaStreamDestroy(first), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(second), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSetMemPool(device, previous), cudaSuccess);
+    ASSERT_EQ(cudaMemPoolDestroy(pool), cudaSuccess);
+}
 
 } // namespace FIDESlib::Testing

@@ -9,7 +9,12 @@
 #include "forwardDefs.cuh"
 #include "openfhe-interface/RawCiphertext.cuh"
 #include <complex>
+#include <functional>
 #include <source_location>
+
+namespace fideslib::memory {
+struct CipherAccess;
+}
 
 namespace FIDESlib::CKKS {
 
@@ -39,8 +44,11 @@ class Ciphertext {
     CudaNvtxRange my_range;
 
     /** @brief Host-resident snapshot of a ciphertext evicted from VRAM via offload(). */
+    friend struct fideslib::memory::CipherAccess;
     struct OffloadedState {
         RawCipherText raw;
+        // Pending pinned D2H snapshots are materialized on fallback or at segment end.
+        std::function<void(RawCipherText&)> materialize;
         bool present = false;
     };
 

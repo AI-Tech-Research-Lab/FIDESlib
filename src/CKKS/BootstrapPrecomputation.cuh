@@ -43,6 +43,10 @@ class BootSnapshot {
     /** Host pointers to the compressed limbs of entry `i`, in order (2*entry(i).slots words). */
     [[nodiscard]] std::vector<const uint64_t*> rows(size_t i) const;
 
+    [[nodiscard]] size_t hostBytes() const {
+        return buffer.rows() * buffer.rowWords() * sizeof(uint64_t);
+    }
+
     [[nodiscard]] size_t rowWords() const {
         return buffer.rowWords();
     }

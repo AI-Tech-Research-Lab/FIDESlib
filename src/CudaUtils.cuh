@@ -148,6 +148,9 @@ class Stream {
 
 template <bool capture> void run_in_graph(cudaGraphExec_t& exec, Stream& s, std::function<void()> run);
 
+/// Live bytes handed out by GPUmalloc, including rounding and excluding free slices.
+size_t GPUliveBytes(int device);
+
 /// Allocate and free GPU memory, using FIDESlib's slab pool by default. With
 /// FIDESLIB_DISABLE_SLAB_POOL set, CUDA orders the allocation and free on `stream`.
 /// `device` is the physical CUDA ordinal that owns the stream. Callers must order

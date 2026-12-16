@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "CKKS/Context.cuh"
+#include "Memory/Temporary.cuh"
 #include "CKKS/Conv.cuh"
 #include "CKKS/ElemenwiseBatchKernels.cuh"
 #include "CKKS/LimbPartition.cuh"
@@ -1238,38 +1239,45 @@ void LimbPartition::loadDecompDigit(const std::vector<std::vector<std::vector<ui
     loadDecompDigit(rows, n, moduli);
 }
 
+LimbPartition::KeyRows LimbPartition::mapKeyRows(const std::vector<std::vector<const uint64_t*>>& data, size_t n,
+    const std::vector<std::vector<uint64_t>>& moduli, void** pointers) {
+    if (n != static_cast<size_t>(cc.N) || data.size() != DECOMPmeta.size() || moduli.size() != data.size() || meta.size() > MAXP)
+        throw std::invalid_argument("Invalid key dimensions");
+    KeyRows rows;
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (moduli[i].size() != data[i].size() || DECOMPlimb.at(i).size() != DECOMPmeta[i].size() || DIGITlimb.at(i).size() != DIGITmeta.at(i).size())
+            throw std::invalid_argument("Invalid key digit layout");
+        for (auto* group : { &DECOMPlimb[i], &DIGITlimb[i] }) {
+            for (auto& limb : *group) {
+                const auto prime = cc.precom.constants[id].primes[PRIMEID(limb)];
+                auto found = std::find(moduli[i].begin(), moduli[i].end(), prime);
+                if (found == moduli[i].end())
+                    throw std::invalid_argument("Missing key modulus");
+                rows.emplace_back(&limb, data[i][found - moduli[i].begin()]);
+            }
+        }
+        for (auto& limb : DECOMPlimb[i])
+            for (size_t j = 0; j < meta.size(); ++j)
+                if (PRIMEID(limb) == meta[j].id)
+                    pointers[j] = std::visit([](auto& l) -> void* { return l.v.data; }, limb);
+    }
+    if (std::find(pointers, pointers + meta.size(), nullptr) != pointers + meta.size())
+        throw std::invalid_argument("Incomplete key pointer table");
+    return rows;
+}
+
 void LimbPartition::loadDecompDigit(const std::vector<std::vector<const uint64_t*>>& data, const size_t n, const std::vector<std::vector<uint64_t>>& moduli) {
     cudaSetDevice(device);
     int limb_size = getLimbSize(*level);
 
     if (cc.GPUid.size() == 1) {
-
-        for (size_t i = 0; i < DECOMPmeta.size(); ++i) {
-            for (auto& j : DECOMPlimb.at(i)) {
-                for (size_t k = 0; k < data.at(i).size(); ++k) {
-                    if (cc.precom.constants[id].primes[PRIMEID(j)] == moduli.at(i).at(k)) {
-                        STREAM(j).wait(s);
-                        SWITCH(j, load_convert(data.at(i).at(k), n));
-                        k = data.at(i).size();
-                    }
-                }
-            }
+        std::vector<void*> pointers(MAXP);
+        for (auto [limb, src] : mapKeyRows(data, n, moduli, pointers.data())) {
+            STREAM(*limb).wait(s);
+            SWITCH((*limb), load_convert(src, n));
         }
-        std::vector<void*> cpu_ptr(MAXP, nullptr);
-        for (size_t i = 0; i < DECOMPmeta.size(); ++i) {
-            for (auto& j : DECOMPlimb.at(i)) {
-                for (size_t k = 0; k < meta.size(); ++k) {
-                    if (PRIMEID(j) == meta.at(k).id) {
-                        if (j.index() == U64) {
-                            cpu_ptr[k] = std::get<U64>(j).v.data;
-                        } else {
-                            cpu_ptr[k] = std::get<U32>(j).v.data;
-                        }
-                    }
-                }
-            }
-        }
-        cudaMemcpyAsync(limbptr.data, cpu_ptr.data(), cpu_ptr.size() * sizeof(void*), cudaMemcpyHostToDevice, s.ptr());
+        cudaMemcpyAsync(limbptr.data, pointers.data(), pointers.size() * sizeof(void*), cudaMemcpyHostToDevice, s.ptr());
+        return;
     } else {
         for (size_t i = 0; i < DECOMPmeta.size(); ++i) {
             for (int32_t j = 0; j < limb_size; ++j) {
@@ -2457,7 +2465,7 @@ void LimbPartition::multScalar(std::vector<uint64_t>& vector) {
     const int limbsize = getLimbSize(*level);
 
     uint64_t* elems;
-    cudaMallocAsync(&elems, vector.size() * sizeof(uint64_t), s.ptr());
+    TemporaryMallocAsync(&elems, vector.size() * sizeof(uint64_t), s.ptr());
     // cudaMalloc(&elems, vector.size() * sizeof(uint64_t));
     cudaMemcpyAsync(elems, vector.data(), vector.size() * sizeof(uint64_t), cudaMemcpyDefault, s.ptr());
 
@@ -2475,14 +2483,14 @@ void LimbPartition::multScalar(std::vector<uint64_t>& vector) {
     for (int i = 0; i < limbsize; i += cc.batch) {
         s.wait(STREAM(limb[i]));
     }
-    cudaFreeAsync(elems, s.ptr());
+    TemporaryFreeAsync(elems, s.ptr());
 }
 
 void LimbPartition::addScalar(std::vector<uint64_t>& vector) {
     const int limbsize = getLimbSize(*level);
     cudaSetDevice(device);
     uint64_t* elems;
-    cudaMallocAsync(&elems, vector.size() * sizeof(uint64_t), s.ptr());
+    TemporaryMallocAsync(&elems, vector.size() * sizeof(uint64_t), s.ptr());
     // cudaMalloc(&elems, vector.size() * sizeof(uint64_t));
     cudaMemcpyAsync(elems, vector.data(), vector.size() * sizeof(uint64_t), cudaMemcpyDefault, s.ptr());
     for (int i = 0; i < limbsize; i += cc.batch) {
@@ -2494,14 +2502,14 @@ void LimbPartition::addScalar(std::vector<uint64_t>& vector) {
     for (int i = 0; i < limbsize; i += cc.batch) {
         s.wait(STREAM(limb[i]));
     }
-    cudaFreeAsync(elems, s.ptr());
+    TemporaryFreeAsync(elems, s.ptr());
 }
 
 void LimbPartition::subScalar(std::vector<uint64_t>& vector) {
     const int limbsize = getLimbSize(*level);
     cudaSetDevice(device);
     uint64_t* elems;
-    cudaMallocAsync(&elems, vector.size() * sizeof(uint64_t), s.ptr());
+    TemporaryMallocAsync(&elems, vector.size() * sizeof(uint64_t), s.ptr());
     // cudaMalloc(&elems, vector.size() * sizeof(uint64_t));
     cudaMemcpyAsync(elems, vector.data(), vector.size() * sizeof(uint64_t), cudaMemcpyDefault, s.ptr());
     for (int i = 0; i < limbsize; i += cc.batch) {
@@ -2512,7 +2520,7 @@ void LimbPartition::subScalar(std::vector<uint64_t>& vector) {
     for (int i = 0; i < limbsize; i += cc.batch) {
         s.wait(STREAM(limb[i]));
     }
-    cudaFreeAsync(elems, s.ptr());
+    TemporaryFreeAsync(elems, s.ptr());
 }
 
 void LimbPartition::add(const LimbPartition& a, const LimbPartition& b, const bool ext_a, const bool ext_b, int slots_b) {
@@ -2653,7 +2661,7 @@ void LimbPartition::evalLinearWSum(uint32_t n, std::vector<const LimbPartition*>
     }
 
     uint64_t* elems;
-    cudaMallocAsync(&elems, weights.size() * sizeof(uint64_t), s.ptr());
+    TemporaryMallocAsync(&elems, weights.size() * sizeof(uint64_t), s.ptr());
     cudaMemcpyAsync(elems, weights.data(), weights.size() * sizeof(uint64_t), cudaMemcpyDefault, s.ptr());
     std::vector<void**> psptr(n, nullptr);
     for (uint32_t i = 0; i < n; ++i) {
@@ -2661,7 +2669,7 @@ void LimbPartition::evalLinearWSum(uint32_t n, std::vector<const LimbPartition*>
         assert(ps[i]->limb.size() >= limbsize);
     }
     void*** d_psptr;
-    cudaMallocAsync(&d_psptr, psptr.size() * sizeof(void**), s.ptr());
+    TemporaryMallocAsync(&d_psptr, psptr.size() * sizeof(void**), s.ptr());
     cudaMemcpyAsync(d_psptr, psptr.data(), psptr.size() * sizeof(void**), cudaMemcpyDefault, s.ptr());
 
     if (!limb.empty() && limbsize > 0) {
@@ -2672,8 +2680,8 @@ void LimbPartition::evalLinearWSum(uint32_t n, std::vector<const LimbPartition*>
             eval_linear_w_sum_<<<dim3{ (uint32_t)GetGridDimX(), (uint32_t)limbsize }, GetBlockDimX(), 0, s.ptr()>>>(n, limbptr.data, d_psptr, elems, PARTITION(id, 0));
         }
     }
-    cudaFreeAsync(elems, s.ptr());
-    cudaFreeAsync(d_psptr, s.ptr());
+    TemporaryFreeAsync(elems, s.ptr());
+    TemporaryFreeAsync(d_psptr, s.ptr());
     for (uint32_t i = 0; i < n; ++i) {
         ps[i]->getS().wait(s);
     }
@@ -2698,7 +2706,7 @@ void LimbPartition::evalLinearWSumMultiple(int max_n,
     }
 
     uint64_t* elems;
-    cudaMallocAsync(&elems, elem.size() * sizeof(uint64_t), c.s.ptr());
+    TemporaryMallocAsync(&elems, elem.size() * sizeof(uint64_t), c.s.ptr());
     cudaMemcpyAsync(elems, elem.data(), elem.size() * sizeof(uint64_t), cudaMemcpyDefault, c.s.ptr());
     std::vector<void**> inptr(max_n + 2 * out.size(), nullptr);
     void*** outptr = inptr.data() + max_n;
@@ -2712,7 +2720,7 @@ void LimbPartition::evalLinearWSumMultiple(int max_n,
         target_limbsize[i] = out[i]->getLimbSize(*out[i]->level);
     }
     void*** d_inptr;
-    cudaMallocAsync(&d_inptr, inptr.size() * sizeof(void**), c.s.ptr());
+    TemporaryMallocAsync(&d_inptr, inptr.size() * sizeof(void**), c.s.ptr());
     void*** d_outptr = d_inptr + max_n;
     int* d_target_limbsize = (int*)(d_inptr + max_n + out.size());
     cudaMemcpyAsync(d_inptr, inptr.data(), inptr.size() * sizeof(void**), cudaMemcpyDefault, c.s.ptr());
@@ -2720,8 +2728,8 @@ void LimbPartition::evalLinearWSumMultiple(int max_n,
         eval_batched_linear_w_sum_with_bias_<<<dim3{ (uint32_t)c.GetGridDimX(), (uint32_t)limbsize }, c.GetBlockDimX(), c.GetBlockDimX() * sizeof(uint64_t) * out.size(), c.s.ptr()>>>(
             max_n, out.size(), d_outptr, d_inptr, d_target_limbsize, elems, PARTITION(c.id, 0), isC1);
     }
-    cudaFreeAsync(elems, c.s.ptr());
-    cudaFreeAsync(d_inptr, c.s.ptr());
+    TemporaryFreeAsync(elems, c.s.ptr());
+    TemporaryFreeAsync(d_inptr, c.s.ptr());
     for (int i = 0; i < max_n; ++i) {
         in[i]->getS().wait(c.s);
     }
@@ -2743,10 +2751,10 @@ void LimbPartition::evalLinearWSumComplex(uint32_t n, std::vector<const LimbPart
         assert(ps[i]->limb.size() >= (size_t)limbsize);
     }
     void*** d_psptr;
-    cudaMallocAsync(&d_psptr, psptr.size() * sizeof(void**), s.ptr());
+    TemporaryMallocAsync(&d_psptr, psptr.size() * sizeof(void**), s.ptr());
     cudaMemcpyAsync(d_psptr, psptr.data(), psptr.size() * sizeof(void**), cudaMemcpyDefault, s.ptr());
     uint64_t* d_w;
-    cudaMallocAsync(&d_w, w.size() * sizeof(uint64_t), s.ptr());
+    TemporaryMallocAsync(&d_w, w.size() * sizeof(uint64_t), s.ptr());
     cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(uint64_t), cudaMemcpyDefault, s.ptr());
 
     if (!limb.empty() && limbsize > 0) {
@@ -2755,8 +2763,8 @@ void LimbPartition::evalLinearWSumComplex(uint32_t n, std::vector<const LimbPart
         eval_linear_w_sum_complex_<<<dim3{ (uint32_t)GetGridDimX(), (uint32_t)limbsize }, GetBlockDimX(), shmem, s.ptr()>>>(
             n, limbptr.data, d_psptr, d_w, getGlobals(), PARTITION(id, 0), with_bias);
     }
-    cudaFreeAsync(d_psptr, s.ptr());
-    cudaFreeAsync(d_w, s.ptr());
+    TemporaryFreeAsync(d_psptr, s.ptr());
+    TemporaryFreeAsync(d_w, s.ptr());
     for (uint32_t i = 0; i < n; ++i) {
         ps[i]->getS().wait(s);
     }
@@ -2787,13 +2795,13 @@ void LimbPartition::evalLinearWSumComplexMultiple(int max_n, const std::vector<c
     }
 
     void*** d_inptr;
-    cudaMallocAsync(&d_inptr, inptr.size() * sizeof(void**), c.s.ptr());
+    TemporaryMallocAsync(&d_inptr, inptr.size() * sizeof(void**), c.s.ptr());
     void*** d_outptr;
-    cudaMallocAsync(&d_outptr, outptr.size() * sizeof(void**), c.s.ptr());
+    TemporaryMallocAsync(&d_outptr, outptr.size() * sizeof(void**), c.s.ptr());
     int* d_target_limbsize;
-    cudaMallocAsync(&d_target_limbsize, target_limbsize.size() * sizeof(int), c.s.ptr());
+    TemporaryMallocAsync(&d_target_limbsize, target_limbsize.size() * sizeof(int), c.s.ptr());
     uint64_t* d_w;
-    cudaMallocAsync(&d_w, w.size() * sizeof(uint64_t), c.s.ptr());
+    TemporaryMallocAsync(&d_w, w.size() * sizeof(uint64_t), c.s.ptr());
     cudaMemcpyAsync(d_inptr, inptr.data(), inptr.size() * sizeof(void**), cudaMemcpyDefault, c.s.ptr());
     cudaMemcpyAsync(d_outptr, outptr.data(), outptr.size() * sizeof(void**), cudaMemcpyDefault, c.s.ptr());
     cudaMemcpyAsync(d_target_limbsize, target_limbsize.data(), target_limbsize.size() * sizeof(int), cudaMemcpyDefault, c.s.ptr());
@@ -2804,10 +2812,10 @@ void LimbPartition::evalLinearWSumComplexMultiple(int max_n, const std::vector<c
         eval_batched_linear_w_sum_complex_with_bias_<<<dim3{ (uint32_t)c.GetGridDimX(), (uint32_t)limbsize }, c.GetBlockDimX(), shmem, c.s.ptr()>>>(
             max_n, (int)out.size(), d_outptr, d_inptr, d_w, d_target_limbsize, c.getGlobals(), PARTITION(c.id, 0), isC1);
     }
-    cudaFreeAsync(d_inptr, c.s.ptr());
-    cudaFreeAsync(d_outptr, c.s.ptr());
-    cudaFreeAsync(d_target_limbsize, c.s.ptr());
-    cudaFreeAsync(d_w, c.s.ptr());
+    TemporaryFreeAsync(d_inptr, c.s.ptr());
+    TemporaryFreeAsync(d_outptr, c.s.ptr());
+    TemporaryFreeAsync(d_target_limbsize, c.s.ptr());
+    TemporaryFreeAsync(d_w, c.s.ptr());
     for (int i = 0; i < max_n; ++i)
         in[i]->getS().wait(c.s);
     for (auto& i : out)

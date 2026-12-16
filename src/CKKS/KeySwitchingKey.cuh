@@ -36,6 +36,8 @@ class KeySwitchingKey {
 
     bool resident = false;
     bool has_snapshot = false;
+    // Both partition streams wait for upload and for every registered reader.
+    bool streamOrdered = false;
 
     explicit KeySwitchingKey(Context& cc);
     KeySwitchingKey(KeySwitchingKey&& k) noexcept;
@@ -63,14 +65,14 @@ class KeySwitchingKey {
 
     /** Free every VRAM limb of a and b, keeping the host snapshot for a later
      * ensureResident(). No-op if already offloaded. Requires has_snapshot.
-     * Synchronizes every device first: KSK limbs are read by kernels enqueued on other
-     * partitions'/auxiliary streams (dotKSK, fused hoisting), so stream-ordered frees
-     * alone cannot prove safety. */
+     * Synchronizes devices unless the key's partition streams already
+     * carry dependencies on every reader and upload. */
     void offload();
 
     /** (Re)generate the VRAM limbs from the host snapshot. No-op if resident.
      * Synchronizes before returning, since callers launch kernels right after. */
-    void ensureResident();
+    void ensureResident(bool ordered = false);
+    std::vector<std::vector<const uint64_t*>> snapshotRows(size_t poly) const;
 
   private:
     void loadLimbs(RawKeySwitchKey& rkk);

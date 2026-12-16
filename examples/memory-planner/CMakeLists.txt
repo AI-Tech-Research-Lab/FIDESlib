@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25.2)
+project(memory_planner_example LANGUAGES CXX)
+find_package(fideslib REQUIRED CONFIG)
+find_package(OpenMP REQUIRED)
+add_executable(planner-example main.cpp)
+target_compile_features(planner-example PRIVATE cxx_std_20)
+target_link_libraries(planner-example PRIVATE fideslib::fideslib OpenMP::OpenMP_CXX)

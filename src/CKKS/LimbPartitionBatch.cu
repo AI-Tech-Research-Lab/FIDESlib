@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "CKKS/Context.cuh"
+#include "Memory/Temporary.cuh"
 #include "CKKS/Conv.cuh"
 #include "CKKS/ElemenwiseBatchKernels.cuh"
 #include "CKKS/LimbPartition.cuh"
@@ -67,7 +68,7 @@ void LimbPartition::addBatchManyToOne(std::vector<LimbPartition*>& parta, const 
     Stream& s = parta[0]->s;
 
     void*** data_ptrs_d;
-    cudaMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
+    TemporaryMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
     // cudaMalloc(&data_ptrs_d, sizeof(void**) * size);
     cudaMemcpyAsync(data_ptrs_d, data_ptrs.data(), sizeof(void**) * size, cudaMemcpyHostToDevice, s.ptr());
     s.wait(partb[0]->s);
@@ -115,7 +116,7 @@ void LimbPartition::addBatchManyToOne(std::vector<LimbPartition*>& parta, const 
         }
     }
     partb[0]->s.wait(s);
-    cudaFreeAsync(data_ptrs_d, s.ptr());
+    TemporaryFreeAsync(data_ptrs_d, s.ptr());
 }
 
 void LimbPartition::multPtBatchManyToOne(std::vector<LimbPartition*>& parta, const std::vector<LimbPartition*>& partb, int stride, double usage) {
@@ -153,14 +154,14 @@ void LimbPartition::multPtBatchManyToOne(std::vector<LimbPartition*>& parta, con
     Stream& s = parta[0]->s;
 
     void*** data_ptrs_d;
-    cudaMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
+    TemporaryMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
     // cudaMalloc(&data_ptrs_d, sizeof(void**) * size);
     cudaMemcpyAsync(data_ptrs_d, data_ptrs.data(), sizeof(void**) * size, cudaMemcpyHostToDevice, s.ptr());
     s.wait(partb[0]->s);
     if (limbsize > 0)
         mult_reuse_b___<<<grid, block, 0, s.ptr()>>>(data_ptrs_d, data_ptrs_d + its * split * partb.size(), PARTITION(parta[0]->id, 0), n, its);
     partb[0]->s.wait(s);
-    cudaFreeAsync(data_ptrs_d, s.ptr());
+    TemporaryFreeAsync(data_ptrs_d, s.ptr());
 }
 
 void LimbPartition::addScalarBatchManyToOne(std::vector<LimbPartition*>& parta, const std::vector<std::vector<unsigned long int>>& vector, int stride, double usage) {
@@ -199,13 +200,13 @@ void LimbPartition::addScalarBatchManyToOne(std::vector<LimbPartition*>& parta, 
     Stream& s = parta[0]->s;
 
     void*** data_ptrs_d;
-    cudaMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
+    TemporaryMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
     // cudaMalloc(&data_ptrs_d, sizeof(void**) * size);
     cudaMemcpyAsync(data_ptrs_d, data_ptrs.data(), sizeof(void**) * size, cudaMemcpyHostToDevice, s.ptr());
 
     if (limbsize > 0)
         add_scalar_reuse_b___<<<grid, block, 0, s.ptr()>>>(data_ptrs_d, data_ptrs_d + its * split * vector.size(), PARTITION(parta[0]->id, 0), n, its);
-    cudaFreeAsync(data_ptrs_d, s.ptr());
+    TemporaryFreeAsync(data_ptrs_d, s.ptr());
 }
 
 void LimbPartition::multScalarBatchManyToOne(std::vector<LimbPartition*>& parta,
@@ -252,14 +253,14 @@ void LimbPartition::multScalarBatchManyToOne(std::vector<LimbPartition*>& parta,
     Stream& s = parta[0]->s;
 
     void*** data_ptrs_d;
-    cudaMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
+    TemporaryMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
     // cudaMalloc(&data_ptrs_d, sizeof(void**) * size);
     cudaMemcpyAsync(data_ptrs_d, data_ptrs.data(), sizeof(void**) * size, cudaMemcpyHostToDevice, s.ptr());
 
     if (limbsize > 0)
         mult_scalar_reuse_b___<<<grid, block, 0, s.ptr()>>>(
             data_ptrs_d, data_ptrs_d + its * split * vector.size(), data_ptrs_d + its * split * vector.size() + split * vector.size() * MAXP, PARTITION(parta[0]->id, 0), n, its);
-    cudaFreeAsync(data_ptrs_d, s.ptr());
+    TemporaryFreeAsync(data_ptrs_d, s.ptr());
 }
 
 void LimbPartition::LTdotProductPtBatch(std::vector<LimbPartition*>& out,
@@ -418,7 +419,7 @@ void LimbPartition::LTdotProductPtBatch(std::vector<LimbPartition*>& out,
     Stream& s = in[0]->s;
 
     void*** data_ptrs_d;
-    cudaMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
+    TemporaryMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
     // cudaMalloc(&data_ptrs_d, sizeof(void**) * size);
     cudaMemcpyAsync(data_ptrs_d, data_ptrs.data(), sizeof(void**) * size, cudaMemcpyHostToDevice, s.ptr());
     s.wait(out[0]->s);
@@ -504,7 +505,7 @@ void LimbPartition::LTdotProductPtBatch(std::vector<LimbPartition*>& out,
     }
     out[0]->s.wait(s);
     pt[0]->s.wait(s);
-    cudaFreeAsync(data_ptrs_d, s.ptr());
+    TemporaryFreeAsync(data_ptrs_d, s.ptr());
 }
 
 void LimbPartition::fusedHoistedRotateBatch(std::vector<LimbPartition*>& out,
@@ -602,7 +603,7 @@ void LimbPartition::fusedHoistedRotateBatch(std::vector<LimbPartition*>& out,
     Stream& s = in[0]->s;
 
     void*** data_ptrs_d;
-    cudaMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
+    TemporaryMallocAsync(&data_ptrs_d, sizeof(void**) * size, s.ptr());
     // cudaMalloc(&data_ptrs_d, sizeof(void**) * size);
     cudaMemcpyAsync(data_ptrs_d, data_ptrs.data(), sizeof(void**) * size, cudaMemcpyHostToDevice, s.ptr());
     s.wait(out[0]->s);
@@ -628,6 +629,6 @@ void LimbPartition::fusedHoistedRotateBatch(std::vector<LimbPartition*>& out,
 
     out[0]->s.wait(s);
     (ksk_a[0] ? ksk_a[0]->s : ksk_a[1]->s).wait(s);
-    cudaFreeAsync(data_ptrs_d, s.ptr());
+    TemporaryFreeAsync(data_ptrs_d, s.ptr());
 }
 } // namespace FIDESlib::CKKS

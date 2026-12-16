@@ -238,6 +238,11 @@ DECOMPlimbptr(std::move(lp.DECOMPlimbptr))
     void generateLimbConstant(int num_elems = -1);
 
     void loadDecompDigit(const std::vector<std::vector<std::vector<uint64_t>>>& data, const std::vector<std::vector<uint64_t>>& moduli);
+    // Resolve the same single-device layout for on-demand and prefetched keys.
+    using KeyRows = std::vector<std::pair<LimbImpl*, const uint64_t*>>;
+    KeyRows mapKeyRows(const std::vector<std::vector<const uint64_t*>>& data, size_t n,
+        const std::vector<std::vector<uint64_t>>& moduli, void** pointers);
+
     /** Same, from host pointers of `n` words per limb ([digit][limb]). */
     void loadDecompDigit(const std::vector<std::vector<const uint64_t*>>& data, size_t n, const std::vector<std::vector<uint64_t>>& moduli);
 

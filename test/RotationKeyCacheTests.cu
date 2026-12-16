@@ -291,6 +291,11 @@ TEST_P(RotationKeyCacheTest, DefaultUnlimitedKeepsKeysResident) {
     auto c1 = MakePlaintextCiphertext();
     FIDESlib::CKKS::Ciphertext GPUct = MakeGpuCiphertext(cc_, c1);
     GPUct.rotate(3, true);
+    // This touched key is now in the LRU but has no recoverable host copy.
+    // Shrinking must terminate without counting a failed eviction.
+    cc_->SetRotationKeyCache(0);
+    EXPECT_EQ(cc_->RotationKeyCacheResidentBytes(), 4 * one_key);
+    EXPECT_TRUE(cc_->IsRotationKeyResident(3));
     ExpectRotationMatchesOpenFHE(c1, GPUct, 3);
 }
 

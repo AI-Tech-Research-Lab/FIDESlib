@@ -21,6 +21,12 @@
 #include "nccl.h"
 #endif
 
+namespace fideslib::memory {
+class Device;
+class Session;
+struct Admission;
+}
+
 namespace FIDESlib::CKKS {
 
 struct BootCacheBlock;
@@ -62,16 +68,16 @@ struct Precomputations {
         std::set<int> pinned;
 
         void touch(int index);
-        /** Stream-ordered offload of rot_keys[index]; updates bookkeeping. Returns
-         * false if the key does not exist, is already offloaded or has no snapshot. */
+        /** Offload a resident, unpinned key with a host snapshot.
+         * Returns true only if the key left VRAM. */
         bool offloadKey(int index);
-        /** Evict LRU keys until resident_bytes + incoming <= budget. Skips pinned
+        /** Evict keys in plan order (LRU by default) until the request fits. Skips pinned
          * keys and keys without a host snapshot; gives up (transient overshoot)
          * when nothing evictable remains. */
-        void evictToFit(size_t budget, size_t incoming);
-        /** Make rot_keys[index] resident, honoring `budget` with evict-before-load
-         * so peak VRAM never exceeds budget + one key. */
-        KeySwitchingKey& ensureResident(int index, size_t budget, bool may_evict);
+        void evictToFit(size_t budget, size_t incoming, fideslib::memory::Session* session = nullptr,
+            const fideslib::memory::Admission* admission = nullptr);
+        /** Evict before loading when allowed, honoring the soft budget. */
+        KeySwitchingKey& ensureResident(int index, size_t budget, bool may_evict, fideslib::memory::Session* session = nullptr);
         /** Account a key registered via AddRotationKey. */
         void registerKey(int index, KeySwitchingKey& ksk);
         /** Reset the bookkeeping (must be called whenever rot_keys is cleared). */
@@ -93,6 +99,12 @@ class ContextData {
     CudaNvtxRange my_range;
     Parameters param;
     Precomputations precom;
+    // One session at a time even when multiple API contexts share these caches.
+    std::shared_ptr<fideslib::memory::Device> planner;
+    void advancePrefetch();
+    void ReleaseBootBlock(BootCacheBlock& block);
+    void beginRotationGroup();
+    void endRotationGroup() noexcept;
     const int logN;
     const int N;
     const RESCALE_TECHNIQUE rescaleTechnique;
@@ -253,7 +265,7 @@ class ContextData {
 
     /** True while a finite cache budget is set; rotation keys created now start offloaded. */
     [[nodiscard]] bool rotationKeysLazy() const {
-        return rotation_key_cache_bytes != SIZE_MAX;
+        return snapshotForBudget || rotation_key_cache_bytes != SIZE_MAX;
     }
 
     /** Manually offload rotation keys to host RAM. Empty `indexes` = all, empty `keyID` =
@@ -290,11 +302,12 @@ class ContextData {
 
     /** True while a finite budget is set; groups built now keep a snapshot and start offloaded. */
     [[nodiscard]] bool bootstrapPrecomputationLazy() const {
-        return bootstrap_cache_bytes != SIZE_MAX;
+        return snapshotForBudget || bootstrap_cache_bytes != SIZE_MAX;
     }
 
     /** Offload every group that has a snapshot, now. */
     void OffloadBootstrapPrecomputation();
+    bool EvictOneBootstrapBlock();
     /** Sum of VRAM bytes currently held by resident groups (every slot count). */
     [[nodiscard]] size_t BootstrapCacheResidentBytes() const;
 
@@ -315,6 +328,8 @@ class ContextData {
     /** }@ */
 
     /** @cond */
+    // A finite shared budget also needs host snapshots at context creation.
+    bool snapshotForBudget = false;
     size_t bootstrap_cache_bytes = SIZE_MAX;
     uint64_t bootstrap_cache_clock = 0;
     uint64_t bootstrap_cache_loaded_bytes = 0;
@@ -350,11 +365,11 @@ struct RotationKeyEvictionHold {
     ContextData& cc;
 
     explicit RotationKeyEvictionHold(ContextData& cc_) : cc(cc_) {
-        ++cc.rotation_key_eviction_hold;
+        cc.beginRotationGroup();
     }
 
     ~RotationKeyEvictionHold() {
-        --cc.rotation_key_eviction_hold;
+        cc.endRotationGroup();
     }
 
     RotationKeyEvictionHold(const RotationKeyEvictionHold&) = delete;

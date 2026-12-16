@@ -18,22 +18,21 @@ struct Lifetime {
 struct Profile {
     std::vector<size_t> peaks;
     std::vector<Lifetime> allocations;
+    size_t slotCount = 0;
     void assignSlots();
 };
 
 struct Workspace {
     int device;
-    size_t limit;
     size_t live = 0, peak = 0, peakTotal = 0, base = 0, managed = 0;
     size_t reuses = 0, marker = 0;
     unsigned suppressed = 0;
-    bool overflow = false;
     Profile profile;
     std::unordered_map<void*, size_t> owners;
     const Profile* prior = nullptr;
     std::vector<void*> slots;
 
-    Workspace(int device, size_t limit) : device(device), limit(limit) {}
+    explicit Workspace(int device) : device(device) {}
     void sample();
     void step();
     void allocated(void* ptr, size_t bytes, bool pooled = true);

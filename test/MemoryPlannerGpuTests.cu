@@ -541,6 +541,17 @@ TEST_F(MemoryPlannerGpu, RecordingUnboundOperandsAndFusedGroup) {
     EXPECT_GT(stats.peakBudgetExcess, 0u);
 }
 
+TEST_F(MemoryPlannerGpu, DefaultModePrefetchesOnReplay) {
+    run({ 1, 2 });
+    EXPECT_EQ(cc->GetMemoryPlannerStats("train").effectiveMode, PlannerMode::Trace);
+    cc->OffloadRotationKeys();
+    run({ 1, 2 });
+    const auto stats = cc->GetMemoryPlannerStats("train");
+    EXPECT_EQ(stats.effectiveMode, PlannerMode::Prefetch) << stats.fallback;
+    EXPECT_EQ(stats.last.rotationPrefetches, 2u);
+    EXPECT_EQ(stats.last.loads, 0u);
+}
+
 TEST_F(MemoryPlannerGpu, ColdReplayUsesNineLoads) {
     const std::vector<int> cycle{ 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5 };
     cc->EnableMemoryPlanner(PlannerMode::Trace);
@@ -559,7 +570,7 @@ TEST_F(MemoryPlannerGpu, ColdReplayUsesNineLoads) {
     EXPECT_NE(json.find("\"type\":\"evict\""), std::string::npos);
 
     cc->OffloadRotationKeys();
-    cc->EnableMemoryPlanner();
+    cc->EnableMemoryPlanner(PlannerMode::NextUse);
     run(cycle);
     auto stats = cc->GetMemoryPlannerStats("train");
     EXPECT_TRUE(stats.replayed);
@@ -576,7 +587,7 @@ TEST_F(MemoryPlannerGpu, ColdReplayUsesNineLoads) {
     EXPECT_FALSE(cc->IsRotationKeyResident(2));
 }
 
-TEST_F(MemoryPlannerGpu, DivergenceAbortAndOverflow) {
+TEST_F(MemoryPlannerGpu, DivergenceAndAbort) {
     run({ 1, 2 });
     run({ 1 });
     run({ 1, 2, 3 });
@@ -596,10 +607,6 @@ TEST_F(MemoryPlannerGpu, DivergenceAbortAndOverflow) {
         EXPECT_THROW(worker.get(), std::logic_error);
     }
     EXPECT_EQ(cc->GetMemoryPlannerStats("train").executions, stats.executions);
-    cc->EnableMemoryPlanner(PlannerMode::NextUse, { 1 });
-    run({ 1, 4, 3 });
-    EXPECT_FALSE(cc->GetMemoryPlannerStats("train").complete);
-    cc->EnableMemoryPlanner();
     run({ 1, 4, 3 });
     EXPECT_TRUE(cc->GetMemoryPlannerStats("train").replayed);
     cc->ClearExecutionPlans();
@@ -609,6 +616,7 @@ TEST_F(MemoryPlannerGpu, DivergenceAbortAndOverflow) {
 }
 
 TEST_F(MemoryPlannerGpu, ExplicitCommandsAndNamedPlans) {
+    cc->EnableMemoryPlanner(PlannerMode::NextUse);
     auto stale = cc->Execution("discard");
     cc->AbortExecution();
     cc->BeginExecution("identity");

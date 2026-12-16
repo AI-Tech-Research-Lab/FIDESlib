@@ -44,8 +44,6 @@ struct MemoryStats {
 };
 
 struct PlannerOptions {
-    /// Maximum events per segment, including group boundaries and evictions.
-    size_t maxEvents = 262144;
     /// Maximum upcoming logical steps, counting a fused group once.
     size_t lookahead = SIZE_MAX;
     /// Reserve each prefetch against this limit until first use or eviction.

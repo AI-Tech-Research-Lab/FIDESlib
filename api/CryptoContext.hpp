@@ -93,9 +93,9 @@ template <> class CryptoContextImpl<DCRTPoly> {
     void ResetMemoryStats();
 
     /// Record key, bootstrap and operand accesses in named segments.
-    /// NextUse learns on the first run and falls back to normal caching on divergence.
-    /// Prefetch schedules asynchronous transfers for eligible single-GPU replays.
-    void EnableMemoryPlanner(PlannerMode mode = PlannerMode::NextUse, PlannerOptions options = {});
+    /// The first pass records accesses. By default, eligible single-GPU replays
+    /// prefetch asynchronously. Select NextUse for predictive eviction with demand loads.
+    void EnableMemoryPlanner(PlannerMode mode = PlannerMode::Prefetch, PlannerOptions options = {});
     /// Assign a stable operand role before a segment. Rebind between iterations.
     /// Keep a strong reference or unbind the role before the next execution.
     /// Adding, removing or changing the type of a role clears all recorded plans.

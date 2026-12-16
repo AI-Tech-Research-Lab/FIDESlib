@@ -93,7 +93,7 @@ After loading the context, wrap a repeated layer, batch or epoch in a named
 execution. Here `RunLayer` stands for your existing computation using `cc`.
 
 ```cpp
-cc->EnableMemoryPlanner(fideslib::PlannerMode::Prefetch);
+cc->EnableMemoryPlanner();  // Prefetch
 for (auto& batch : batches) {
     auto pass = cc->Execution("layer");
     RunLayer(batch);
@@ -110,14 +110,16 @@ uses graph steps, independent of elapsed time. The computation runs every pass.
 The planner recognizes keys, bootstrap blocks, plaintexts and regular
 ciphertexts automatically. A scope without `Finish()` discards its recording.
 
-- `Trace` records only. `NextUse` (the default when enabled) favors evicting
-  keys and bootstrap blocks needed farthest in the future. `Prefetch` adds
-  asynchronous transfers on one GPU with 64-bit limbs.
+- The planner stays off until enabled. `EnableMemoryPlanner()` selects
+  `Prefetch` for asynchronous transfers on one GPU with 64-bit limbs.
+  Use `cc->EnableMemoryPlanner(fideslib::PlannerMode::NextUse)` for predictive
+  eviction with on-demand loads. `Trace` records only.
 - Check `stats.replayed`, `stats.effectiveMode` and `stats.fallback`. For
   `sequence changed`, give each stable sequence its own name or wrap a smaller
-  block. For `trace limit`, shorten the block or raise `PlannerOptions::maxEvents`
-  when enabling the planner. The default is 262,144 events and separately
-  262,144 workspace allocations per execution.
+  block.
+- Events and workspace allocations are recorded in host RAM with no fixed
+  count limit. Reuse the same name across passes to replace the previous
+  trace. Call `cc->ClearExecutionPlans()` between runs to release stored plans.
 - `cc->DisableMemoryPlanner()` keeps the cache contents and limits. Calls
   outside a named execution use on-demand caching.
 

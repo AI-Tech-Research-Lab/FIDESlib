@@ -27,10 +27,9 @@ int main(int argc, char** argv) {
     auto input = cc->Encrypt(keys.publicKey, pt);
     cc->EvalRotate(input, 1);
     cc->SetRotationKeyCache(3 * cc->GetRotationKeyCacheResidentBytes());
-    cc->EnableMemoryPlanner();
 
     if (argc >= 2 && std::string_view(argv[1]) == "--operands") {
-        cc->EnableMemoryPlanner(PlannerMode::Prefetch);
+        cc->EnableMemoryPlanner();
         cc->BindPlannerPlaintext("weight", pt);
         for (int pass = 0; pass < 3; ++pass) {
             auto batch = cc->EvalAdd(input, double(pass + 1));
@@ -54,6 +53,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    cc->EnableMemoryPlanner(PlannerMode::NextUse);
     auto cycle = [&] {
         auto scope = cc->Execution("cycle");
         for (int repeat = 0; repeat < 3; ++repeat)

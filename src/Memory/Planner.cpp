@@ -1,5 +1,6 @@
 #include "Planner.hpp"
 #include <algorithm>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -29,7 +30,8 @@ void Profile::assignSlots() {
         return allocations[i].freeBefore < allocations[j].freeBefore;
     });
     std::multimap<size_t, size_t> available;
-    size_t cursor = 0, slots = 0;
+    size_t cursor = 0;
+    slotCount = 0;
     for (size_t i = 0; i < allocations.size(); ++i) {
         while (cursor < byEnd.size() && allocations[byEnd[cursor]].freeBefore <= i) {
             const auto& done = allocations[byEnd[cursor++]];
@@ -40,7 +42,7 @@ void Profile::assignSlots() {
             continue; // may escape to the next execution
         auto found = available.find(life.bytes);
         if (found == available.end())
-            life.slot = slots++;
+            life.slot = slotCount++;
         else {
             life.slot = found->second;
             available.erase(found);
@@ -49,11 +51,6 @@ void Profile::assignSlots() {
 }
 
 void Workspace::allocated(void* ptr, size_t bytes, bool pooled) {
-    if (profile.allocations.size() == limit) {
-        overflow = true;
-        prior = nullptr;
-        return;
-    }
     const size_t ordinal = profile.allocations.size();
     if (prior) {
         if (ordinal >= prior->allocations.size() || prior->allocations[ordinal].bytes != bytes || prior->allocations[ordinal].pooled != pooled ||
@@ -62,9 +59,9 @@ void Workspace::allocated(void* ptr, size_t bytes, bool pooled) {
         else if (pooled && ptr == preferred(bytes))
             ++reuses;
     }
-    owners.emplace(ptr, ordinal);
     profile.allocations.push_back({ bytes, profile.peaks.size() - 1 });
     profile.allocations.back().pooled = pooled;
+    owners.emplace(ptr, ordinal);
     live += bytes;
     sample();
 }
@@ -99,7 +96,7 @@ void* Workspace::preferred(size_t bytes) const {
 void Session::profile(int device, size_t live, size_t budget, size_t margin) {
     if (!Workspace::current.expired())
         throw std::logic_error("Overlapping workspace profiles on one thread");
-    workspace = std::make_shared<Workspace>(device, owner.options.maxEvents);
+    workspace = std::make_shared<Workspace>(device);
     trace.budget = budget;
     trace.margin = margin;
     for (const auto& r : trace.resources) {
@@ -112,13 +109,13 @@ void Session::profile(int device, size_t live, size_t budget, size_t margin) {
     workspace->sample();
     if (replay && owner.options.reuseWorkspace) {
         workspace->prior = &owner.records.at(name).trace.workspace;
-        workspace->slots.resize(workspace->prior->allocations.size());
+        workspace->slots.resize(workspace->prior->slotCount);
     }
     Workspace::current = workspace;
 }
 
 void Session::node(const char* operation) {
-    if (!workspace || truncated)
+    if (!workspace || recordingFailure)
         return;
     trace.nodes.emplace_back(operation);
     observe(Action::Node);
@@ -156,7 +153,6 @@ Session::Session(Plans& plans, std::string segment, uint64_t version)
     : owner(plans), name(std::move(segment)), revision(version) {
     if (name.empty())
         throw std::invalid_argument("Empty execution name");
-    trace.events.reserve(owner.options.maxEvents);
     auto it = owner.records.find(name);
     if (owner.mode != PlannerMode::Trace && it != owner.records.end() && it->second.revision == revision &&
         it->second.autoBind == owner.options.autoBindOperands) {
@@ -174,13 +170,8 @@ void Session::stopReplay() {
 }
 
 void Session::advance() {
-    if (workspace) {
+    if (workspace)
         workspace->step();
-        if (workspace->overflow) {
-            truncated = true;
-            stopReplay();
-        }
-    }
     if (!transfers || !replay || (cursor == replay->expected.size() && trace.budget == SIZE_MAX))
         return;
     if (!program) {
@@ -274,7 +265,7 @@ bool Session::expectsInput(Kind kind) const {
 }
 
 void Session::noteOutput(const std::shared_ptr<void>& value, uint32_t handle) {
-    if (nextOutput >= owner.options.maxEvents || contains(value.get()) || outputs.contains(handle))
+    if (contains(value.get()) || outputs.contains(handle))
         return;
     outputs.emplace(handle, Output{value, nextOutput++, SIZE_MAX, 0});
     pendingOutputs.push_back(handle);
@@ -518,7 +509,7 @@ void Session::add(const void* object, Resource resource) {
 void Session::observe(Action action, const void* object, bool hit) noexcept {
     const auto it = ids.find(object);
     if (object && it == ids.end()) {
-        truncated = true;
+        recordingFailure = "unregistered resource";
         stopReplay();
         return;
     }
@@ -574,12 +565,17 @@ void Session::observe(Action action, const void* object, bool hit) noexcept {
         counters.loadedBytes += trace.resources[id].bytes;
     }
 
-    if (trace.events.size() == owner.options.maxEvents) {
-        truncated = true;
+    if (recordingFailure)
+        return;
+    // This hook also runs during cleanup. If growing the log fails, keep
+    // the last complete plan and let the current computation finish on demand.
+    try {
+        trace.events.push_back({ action, id, hit });
+    } catch (const std::bad_alloc&) {
+        recordingFailure = "insufficient host memory for trace";
         stopReplay();
         return;
     }
-    trace.events.push_back({ action, id, hit });
     if (workspace && action != Action::Evict && action != Action::Prefetch) {
         if (action == Action::BeginGroup)
             ++groupDepth;
@@ -611,8 +607,7 @@ void Session::finish() {
         diverged = true;
         stopReplay();
     }
-    truncated |= discoveredProducers.size() > owner.options.maxEvents - trace.events.size();
-    if (!truncated && !changed)
+    if (!recordingFailure && !changed)
         finalizeAutomatic();
     auto& record = owner.records[name];
     auto stats = record.stats;
@@ -623,13 +618,14 @@ void Session::finish() {
     const auto usable = trace.budget - trace.margin;
     stats.peakBudgetExcess = stats.peakPlannedBytes - std::min(usable, stats.peakPlannedBytes);
     if (workspace) {
-        truncated |= workspace->overflow;
         counters.workspaceAllocations = workspace->profile.allocations.size();
         counters.workspaceReuses = workspace->reuses;
         Workspace::current.reset();
         workspace->prior = nullptr;
-        workspace->profile.assignSlots();
-        trace.workspace = std::move(workspace->profile);
+        if (!recordingFailure && !changed) {
+            workspace->profile.assignSlots();
+            trace.workspace = std::move(workspace->profile);
+        }
     }
     stats.total.workspaceAllocations += counters.workspaceAllocations;
     stats.total.workspaceReuses += counters.workspaceReuses;
@@ -663,8 +659,9 @@ void Session::finish() {
         transfers && (backendFallback.empty() || counters.prefetches) ? PlannerMode::Prefetch : PlannerMode::NextUse;
     stats.divergences += diverged;
     stats.replayed = replay != nullptr;
-    stats.complete = !truncated && !changed;
-    stats.fallback = changed ? "cache configuration changed" : truncated ? "trace limit" : diverged ? "sequence changed" : backendFallback;
+    stats.complete = !recordingFailure && !changed;
+    stats.fallback = changed ? "cache configuration changed" :
+                     recordingFailure ? recordingFailure : diverged ? "sequence changed" : backendFallback;
     if (stats.complete) {
         trace.events.shrink_to_fit();
         if (!replay) {

@@ -190,7 +190,7 @@ class Session {
     void releaseOperands();
     void retireIntermediates();
     void prepareIntermediates();
-    bool automaticEnabled() const { return owner.options.autoBindOperands && !truncated && !changed; }
+    bool automaticEnabled() const { return owner.options.autoBindOperands && !recordingFailure && !changed; }
     void discover(const std::shared_ptr<void>& value, Resource resource, uint32_t handle);
     void noteOutput(const std::shared_ptr<void>& value, uint32_t handle);
     size_t eventCount() const { return trace.events.size(); }
@@ -270,7 +270,7 @@ class Session {
     enum class Residency { Absent, Managed, Workspace };
     std::vector<Residency> residency;
     bool changed = false;
-    bool truncated = false;
+    const char* recordingFailure = nullptr;
     bool diverged = false;
 };
 

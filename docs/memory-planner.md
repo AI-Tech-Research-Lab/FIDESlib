@@ -88,8 +88,13 @@ cc->ExportExecutionTrace("train", "train.json");  // optional
 - Use `PlannerMode::Trace` for baseline measurements. `stats.last` and `stats.total` report
   requests, hits, loads, logical bytes loaded and evictions. `stats.replayed`, `stats.complete`
   and `stats.fallback` describe the last finished pass. Changing cache budgets or pins during
-  a pass or exceeding `PlannerOptions::maxEvents` makes that trace incomplete. The last
-  complete trace remains available. Change budgets and pins between passes when possible.
+  a pass makes that trace incomplete. The last complete trace remains available.
+  Change budgets and pins between passes when possible.
+- Trace storage grows with the actual number of events and workspace allocations
+  in host RAM, outside the VRAM budget. During replay the previous trace and the
+  new recording coexist. Each successful pass replaces the trace for its name.
+  Reuse names across iterations and split very large graphs if RAM is scarce.
+  When upgrading, remove `maxEvents` from `PlannerOptions` and rebuild C++ callers.
 - `ClearExecutionPlans()` drops the records. `DisableMemoryPlanner()` also disables tracking.
   Both leave the cache contents and all configured limits intact. Individual cache limits
   cover payloads. The shared budget also accounts for workspace.
@@ -106,7 +111,7 @@ without host snapshots evictable. This example reserves 512 MiB within 12 GiB.
 ```cpp
 cc->SetVRAMBudget(12ull << 30, 512ull << 20);
 cc->LoadContext(keys.publicKey);
-cc->EnableMemoryPlanner(fideslib::PlannerMode::Prefetch);
+cc->EnableMemoryPlanner();  // Prefetch
 for (auto& batch : batches) {
     auto pass = cc->Execution("layer");
     RunLayer(batch);
@@ -156,8 +161,8 @@ across caches. A new complete workspace profile updates the next replay.
   orders the receiving stream after the freeing stream. A changed allocation sequence
   disables further hints. The direct CUDA allocator skips this optimization.
   `stats.last.workspaceAllocations` and `stats.last.workspaceReuses` count recorded
-  allocations and successful reuse hints, respectively. `maxEvents` bounds each of
-  the event and allocation logs separately.
+  allocations and successful reuse hints, respectively. The replay stores one
+  device pointer per reuse slot. Disjoint lifetimes can share a slot.
 
 ### Automatic operands and optional bindings
 
@@ -227,7 +232,8 @@ for (auto& input : batches) {
 Prefetch currently requires one GPU, U64 limbs, pinned host snapshots and pinned staging
 tables. The planner uses `NextUse` on unsupported replays. Check `stats.effectiveMode` and
 `stats.fallback` for the actual policy and reason. A zero lookahead or in-flight limit disables
-prefetch. The default `EnableMemoryPlanner()` selects `NextUse`.
+prefetch. Calling `EnableMemoryPlanner()` selects `Prefetch`. For predictive
+eviction with on-demand loads, call `cc->EnableMemoryPlanner(fideslib::PlannerMode::NextUse)`.
 
 - At the start of the first eligible replay the planner simulates demand-only `NextUse`.
   It pairs each load with its evictions and walks the recorded sequence backward to find

@@ -60,6 +60,41 @@ void checkLaunchPolicy() {
     check(adapter.issued && session.peakInFlight == 6000);
 }
 
+void checkLongRecording() {
+    // Exceed the former 2^18 ceiling for both logs without allocating GPU memory.
+    constexpr size_t count = 300000;
+    Plans plans{ fideslib::PlannerMode::NextUse, {}, {} };
+    int key = 0, scratch = 0;
+    for (size_t pass = 0; pass < 3; ++pass) {
+        Session session(plans, "long", 1);
+        session.addBudget(0);
+        session.addBudget(1);
+        session.add(&key, { 1, 0, 1, true, false, true, 0 });
+        session.profile(0, 1, SIZE_MAX, 0);
+        for (size_t i = 0; i < count; ++i) {
+            session.observe(Action::Require, &key, true);
+            session.advance();
+            session.workspace->allocated(&scratch, sizeof(scratch));
+            session.workspace->freed(&scratch);
+        }
+        session.finish();
+        const auto& record = plans.records.at("long");
+        check(record.stats.complete && record.stats.replayed == (pass != 0));
+        check(record.trace.events.size() == count && record.schedule.expected.size() == count);
+        check(record.trace.workspace.allocations.size() == count);
+        check(record.trace.workspace.slotCount == 1);
+        check(record.stats.last.workspaceReuses == (pass ? count - 1 : 0));
+    }
+
+    // An incomplete pass must still leave the last complete recording intact.
+    Session failed(plans, "long", 1);
+    failed.observe(Action::Require, &key, true);
+    failed.finish();
+    const auto& record = plans.records.at("long");
+    check(!record.stats.complete && record.stats.fallback == "unregistered resource");
+    check(record.trace.events.size() == count);
+}
+
 void checkGlobalPlan() {
     // Both future readers are idle. Keep the mutable ciphertext even if
     // the key is used sooner, avoiding a download to make room.
@@ -322,6 +357,7 @@ size_t optimal(const Trace& trace) {
 
 int main() {
     checkLaunchPolicy();
+    checkLongRecording();
     checkGlobalPlan();
     checkIntervals();
     checkOperandLifetimes();
@@ -367,8 +403,8 @@ int main() {
     check(simulate(twoSets, Policy::NextUse).counters.loads == 2);
 
     // A changed group shape must invalidate replay even if the raw keys match.
-    Plans plans{ fideslib::PlannerMode::NextUse, { 20 }, {} };
-    Plans other{ fideslib::PlannerMode::NextUse, { 20 }, {} };
+    Plans plans{ fideslib::PlannerMode::NextUse, {}, {} };
+    Plans other{ fideslib::PlannerMode::NextUse, {}, {} };
     Device device;
     int key = 0;
     auto begin = [&] {

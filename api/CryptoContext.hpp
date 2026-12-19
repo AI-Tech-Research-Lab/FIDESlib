@@ -87,7 +87,8 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// still apply under it.
     void SetVRAMBudget(size_t bytes);
     size_t GetVRAMBudget() const;
-    /// @brief {budget, bytes held from CUDA, their peak since ResetVRAMPeak()} on the context's first device.
+    /// @brief {budget, bytes held from CUDA, their peak since ResetVRAMPeak(), the part of them idle in the pool} on the
+    /// context's first device.
     std::vector<size_t> GetVRAMStats() const;
     void ResetVRAMPeak();
 

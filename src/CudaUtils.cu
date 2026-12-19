@@ -797,6 +797,16 @@ size_t GPUreleaseIdle(const int device) {
     return releaseIdleSlabs(device);
 }
 
+size_t GPUidleBytes(const int device) {
+    if (SlabPoolDisabled())
+        return 0;
+    std::lock_guard lock(mempool_lock[device]);
+    size_t idle = 0;
+    for (const auto& [bytes, chunks] : size_to_memory[device])
+        idle += chunks.size() * static_cast<size_t>(bytes);
+    return idle;
+}
+
 void GPUsetBudget(const int device, const size_t bytes) {
     vram_budget[device] = bytes == SIZE_MAX ? 0 : std::max<size_t>(bytes, 1);
 }

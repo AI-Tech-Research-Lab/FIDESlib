@@ -1134,8 +1134,10 @@ size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const 
             for (const auto& [idx, ksk] : kp.rot_keys)
                 if (ksk.isResident() && !kp.pinned.contains(idx) && ksk.hasSnapshot())
                     evictable += ksk.limbBytes();
+        // idle pool memory counts as free: the uploads reuse it
         const size_t reserved = GPUreservedBytes(GPUid[0]);
-        const size_t fixed = reserved - std::min(evictable, reserved) + reserve;
+        const size_t live = reserved - std::min(GPUidleBytes(GPUid[0]), reserved);
+        const size_t fixed = live - std::min(evictable, live) + reserve;
         room = budget > fixed ? budget - fixed : 0;
     }
     for (auto& [kid, kp] : precom.keys) {

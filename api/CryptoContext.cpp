@@ -306,9 +306,9 @@ size_t CryptoContextImpl<DCRTPoly>::GetVRAMBudget() const {
 
 std::vector<size_t> CryptoContextImpl<DCRTPoly>::GetVRAMStats() const {
     if (this->devices.empty())
-        return { SIZE_MAX, 0, 0 };
+        return { SIZE_MAX, 0, 0, 0 };
     const int dev = this->devices[0];
-    return { FIDESlib::GPUbudget(dev), FIDESlib::GPUreservedBytes(dev), FIDESlib::GPUpeakReservedBytes(dev) };
+    return { FIDESlib::GPUbudget(dev), FIDESlib::GPUreservedBytes(dev), FIDESlib::GPUpeakReservedBytes(dev), FIDESlib::GPUidleBytes(dev) };
 }
 
 void CryptoContextImpl<DCRTPoly>::ResetVRAMPeak() {

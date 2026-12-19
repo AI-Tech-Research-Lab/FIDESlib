@@ -196,6 +196,8 @@ void GPUremoveReclaimer(int device, int id);
 bool GPUmakeRoom(int device, size_t bytes);
 /// Hand idle slabs back to CUDA (stream-ordered, no host sync); returns their bytes.
 size_t GPUreleaseIdle(int device);
+/// Bytes waiting in FIDESlib's free lists: held from CUDA (part of GPUreservedBytes) but free to reuse.
+size_t GPUidleBytes(int device);
 /// @}
 
 /// @brief A host-side table of `rows` x `n` 64-bit words in one buffer, page-locked when the

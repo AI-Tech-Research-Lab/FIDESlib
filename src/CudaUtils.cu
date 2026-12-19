@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <execinfo.h>
 #include <atomic>
+#include <string_view>
+#include <stdexcept>
+#include <charconv>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -724,7 +727,8 @@ static size_t releaseIdleSlabsLocked(const int device) {
             if (it == slabs.begin())
                 return slabs.end();
             --it;
-            return (char*)p < it->first + it->second ? it : slabs.end();
+            const size_t offset = (char*)p - it->first;
+            return offset < it->second && offset % bytes == 0 ? it : slabs.end();
         };
         // a slab is idle when every slice carved from it is back in the free list
         std::unordered_map<char*, size_t> free_count;
@@ -862,13 +866,9 @@ bool GPUmakeRoom(const int device, const size_t bytes) {
     return ok;
 }
 
-/// cudaMallocAsync under the budget. When CUDA itself is out of memory, release everything idle (FIDESlib's slabs and
-/// CUDA's pool), evict what can be evicted, and retry once.
-static cudaError_t reserveFromCuda(const int device, void** ptr, const size_t bytes, cudaStream_t stream) {
-    GPUmakeRoom(device, bytes);
-    cudaError_t err = cudaMallocAsync(ptr, bytes, stream);
-    if (err != cudaErrorMemoryAllocation)
-        return err;
+/// CUDA itself is out of memory: release everything idle (FIDESlib's slabs and CUDA's pool) and evict what can be
+/// evicted, budget or not, before the caller retries once. Call without mempool_lock[device].
+static void recoverFromOutOfMemory(const int device, const size_t bytes) {
     cudaGetLastError();
     releaseIdleSlabs(device);
     const size_t budget = vram_budget[device].load();
@@ -881,27 +881,49 @@ static cudaError_t reserveFromCuda(const int device, void** ptr, const size_t by
     cudaDeviceGetDefaultMemPool(&mp, device);
     cudaMemPoolTrimTo(mp, 0);
     cudaSetDevice(current);
+}
+
+/// cudaMallocAsync under the budget, with one retry after recoverFromOutOfMemory(). Call without mempool_lock[device].
+static cudaError_t reserveFromCuda(const int device, void** ptr, const size_t bytes, cudaStream_t stream) {
+    GPUmakeRoom(device, bytes);
+    cudaError_t err = cudaMallocAsync(ptr, bytes, stream);
+    if (err != cudaErrorMemoryAllocation)
+        return err;
+    recoverFromOutOfMemory(device, bytes);
     return cudaMallocAsync(ptr, bytes, stream);
+}
+
+/// Slab size for chunks of 64 KiB and up: FIDESLIB_SLAB_SIZE_MIB (default 1024) rounded down to whole chunks, at least
+/// one chunk. 0 gives one chunk per slab, so a freed chunk can go back to CUDA on its own.
+static size_t largeSlabBytes(const size_t chunkBytes) {
+    static const size_t target = []() -> size_t {
+        constexpr size_t MiB = 1024 * 1024;
+        const char* value = std::getenv("FIDESLIB_SLAB_SIZE_MIB");
+        if (!value || !*value)
+            return 1024 * MiB;
+        std::string_view text(value);
+        size_t mib = 0;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, mib);
+        if (result.ec != std::errc{} || result.ptr != end || mib > SIZE_MAX / MiB)
+            throw std::invalid_argument("FIDESLIB_SLAB_SIZE_MIB must be a nonnegative integer MiB size that fits in size_t");
+        return mib * MiB;
+    }();
+    return std::max(size_t{ 1 }, target / chunkBytes) * chunkBytes;
 }
 
 // void* GPUmalloc(int id, int bytes, cudaStream_t stream, FIDESlib::CKKS::Context& cc) {
 void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
     void* ptr = nullptr;
 
-    // one chunk per slab from 64 KiB up, so GPUtrim can return every freed limb to CUDA
-    uint64_t slab_bytes = 0;
-
-    if (bytes < 64 * 1024) {
+    const bool small = bytes < 64 * 1024;
+    if (small) {
         int next_pow2 = 1024;
         while (next_pow2 < bytes) {
             next_pow2 *= 2;
         }
         bytes = next_pow2;
         cache = true;
-        slab_bytes = (uint64_t)bytes * 1024;   // small chunks keep FIDESlib's 1024 per slab
-    }
-    if (slab_bytes == 0) {
-        slab_bytes = (uint64_t)bytes;
     }
     if (SlabPoolDisabled()) {
         SelectAllocatorStreamDevice(device, stream);
@@ -911,46 +933,44 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
     }
 #if MEMPOOL
     if (cache && (bytes & (bytes - 1)) == 0) {
-        std::vector<void*>& free_limb = size_to_memory[device][bytes];
-
-        if (s[device].ptr() == nullptr) {
-            mempool_lock[device].lock();
-            if (s[device].ptr() == nullptr) {
-                s[device].init();
-            }
-            mempool_lock[device].unlock();
-        }
+        // Observe the free list and order the handoff under the same lock: a slice freed after our wait was enqueued
+        // cannot be handed over unordered.
+        std::unique_lock lock(mempool_lock[device]);
+        auto& free_limb = size_to_memory[device][bytes];
+        if (s[device].ptr() == nullptr)
+            s[device].init();
         CudaCheckErrorModNoSync;
+        const size_t slab_bytes = small ? size_t(bytes) * 1024 : largeSlabBytes(bytes);
+        if (free_limb.empty() && GPUbudget(device) != SIZE_MAX) {
+            // making room evicts, and evictions free through this lock: let go of it meanwhile
+            lock.unlock();
+            GPUmakeRoom(device, slab_bytes);
+            lock.lock();
+        }
         if (free_limb.empty()) {
-            void* base;
-            CheckAllocatorCuda(reserveFromCuda(device, &base, slab_bytes, s[device].ptr()), "cudaMallocAsync");
-            addReserved(device, slab_bytes);
-
-            mempool_lock[device].lock();
-            slab_registry[device][bytes].emplace((char*)base, slab_bytes);
-            for (uint64_t i = 0; i < slab_bytes; i += bytes) {
-                free_limb.emplace_back(((char*)base) + i);
+            void* base = nullptr;
+            cudaError_t err = cudaMallocAsync(&base, slab_bytes, s[device].ptr());
+            if (err == cudaErrorMemoryAllocation) {
+                lock.unlock();
+                recoverFromOutOfMemory(device, slab_bytes);
+                lock.lock();
+                err = cudaMallocAsync(&base, slab_bytes, s[device].ptr());
             }
+            CheckAllocatorCuda(err, "cudaMallocAsync");
+            addReserved(device, slab_bytes);
+            slab_registry[device][bytes].emplace((char*)base, slab_bytes);
+            for (size_t i = 0; i < slab_bytes; i += bytes)
+                free_limb.emplace_back(((char*)base) + i);
             // Keep the pool NVTX lifetime in sync with the memory actually reserved for this chunk size.
             NvtxPoolRecordSlab(device, bytes, slab_bytes);
-            mempool_lock[device].unlock();
         }
         CudaCheckErrorModNoSync;
-
-        // if (stream != nullptr) {
         s[device].record();
         CudaCheckErrorModNoSync;
         cudaStreamWaitEvent(stream, s[device].ev);
-        //}
-
         CudaCheckErrorModNoSync;
-        mempool_lock[device].lock();
         ptr = free_limb.back();
         free_limb.pop_back();
-        mempool_lock[device].unlock();
-        // ptr = free_limb.front();
-        // free_limb.pop_front();
-        // std::cout << "get " << ptr << std::endl;
         return ptr;
     }
 
@@ -985,23 +1005,15 @@ void GPUfree(void* ptr, int device, int bytes, cudaStream_t stream, bool cache) 
 
 #if MEMPOOL
     if (cache && (bytes & (bytes - 1)) == 0) {
-        std::vector<void*>& free_limb = size_to_memory[device][bytes];
-        if (s[device].ptr() == nullptr) {
-            mempool_lock[device].lock();
+        std::lock_guard lock(mempool_lock[device]);
+        auto& free_limb = size_to_memory[device][bytes];
+        if (s[device].ptr() == nullptr)
             s[device].init();
-            mempool_lock[device].unlock();
-        }
         CudaCheckErrorModNoSync;
-        // cudaDeviceSynchronize();
-        // if (stream != nullptr) {
         if (!gpufree_presynced) // redundant while ContextData::clearAuxilarPoly holds the device synchronized
             s[device].wait(stream);
-        //}
         CudaCheckErrorModNoSync;
-        mempool_lock[device].lock();
         free_limb.emplace_back(ptr);
-        mempool_lock[device].unlock();
-        // std::cout << "free " << ptr << std::endl;
         return;
     }
 #endif

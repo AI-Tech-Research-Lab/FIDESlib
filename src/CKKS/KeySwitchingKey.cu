@@ -164,6 +164,7 @@ void KeySwitchingKey::ensureResident() {
     const auto t0 = std::chrono::steady_clock::now();
     loadLimbsFromSnapshot();
     cc->key_sync_loads += 1;
+    cc->key_sync_bytes += limbBytes();
     cc->key_sync_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     resident = true;
 }
@@ -186,6 +187,7 @@ void KeySwitchingKey::prefetch(cudaStream_t copy) {
         b.loadDecompDigit(snapshotRows(1), snapshot.rows.rowWords(), snapshot.moduli[1]);
         synchronizeDevices();
         cc->key_sync_loads += 1;
+        cc->key_sync_bytes += limbBytes();
     }
     if (async) {
         cudaEventCreateWithFlags(&upload, cudaEventDisableTiming);

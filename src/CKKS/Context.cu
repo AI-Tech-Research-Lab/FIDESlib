@@ -828,7 +828,28 @@ KeySwitchingKey& Precomputations::KeyPrecomputations::ensureResident(const int i
     if (used.insert(index).second)
         used_order.push_back(index);
     touch(index);
+    // may_evict is false exactly while a RotationKeyEvictionHold is active
+    if (may_evict) {
+        last = index;
+    } else {
+        held.insert(index);
+    }
     return ksk;
+}
+
+size_t Precomputations::KeyPrecomputations::reclaim(const size_t bytes) {
+    std::vector<int> victims;
+    size_t freed = 0;
+    for (auto it = lru_order.rbegin(); it != lru_order.rend() && freed < bytes; ++it) {
+        const auto ksk = rot_keys.find(*it);
+        if (pinned.contains(*it) || held.contains(*it) || *it == last || ksk == rot_keys.end() || !ksk->second.isResident() || !ksk->second.hasSnapshot())
+            continue;
+        victims.push_back(*it);
+        freed += ksk->second.limbBytes();
+    }
+    for (const int idx : victims)
+        offloadKey(idx);
+    return freed;
 }
 
 std::vector<int> Precomputations::KeyPrecomputations::takeUses() {
@@ -850,6 +871,8 @@ void Precomputations::KeyPrecomputations::resetCacheBookkeeping() {
     lru_order.clear();
     lru_pos.clear();
     pinned.clear();
+    held.clear();
+    last = -1;
 }
 
 void Precomputations::KeyPrecomputations::enforceBudget(const size_t budget) {
@@ -1014,6 +1037,42 @@ void ContextData::OffloadBootstrapPrecomputation() {
     evictBootstrapCache(*this, 0, 0, nullptr);
 }
 
+size_t ContextData::ReclaimCaches(const size_t bytes) {
+    size_t freed = 0;
+    for (auto& [keyID, kp] : precom.keys) {
+        if (freed >= bytes)
+            break;
+        freed += kp.reclaim(bytes - freed);
+    }
+    if (freed >= bytes)
+        return freed;
+    // bootstrap groups, most recently used first (see evictBootstrapCache), except the newest: its stage may still be
+    // enqueuing
+    std::vector<std::pair<BootCacheBlock*, std::vector<Plaintext>*>> candidates;
+    for (auto& [key, precomp] : precom.boot) {
+        precomp.forEachBlock([&](BootCacheBlock& block, std::vector<Plaintext>& pts) {
+            if (block.resident && block.hasSnapshot())
+                candidates.emplace_back(&block, &pts);
+        });
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first->last_use > b.first->last_use; });
+    if (!candidates.empty() && candidates.front().first->last_use == bootstrap_cache_clock)
+        candidates.erase(candidates.begin());
+    size_t n = 0;
+    while (n < candidates.size() && freed < bytes) {
+        freed += candidates[n].first->bytes;
+        ++n;
+    }
+    candidates.resize(n);
+    freeBootBlocks(*this, candidates);
+    return freed;
+}
+
+void ContextData::endRotationHold() {
+    for (auto& [keyID, kp] : precom.keys)
+        kp.held.clear();
+}
+
 size_t ContextData::BootstrapCacheResidentBytes() const {
     size_t bytes = 0;
     for (const auto& [key, precomp] : precom.boot) {
@@ -1063,9 +1122,22 @@ std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std
     return pts;
 }
 
-size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID) {
+size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID, const size_t reserve) {
     CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
     size_t issued = 0;
+    // under a VRAM budget, prefetched keys get what is left after everything but evictable keys, less the reserve
+    // the next operations are expected to allocate (shortcut: the first device's budget, enough for one GPU)
+    size_t room = SIZE_MAX;
+    if (const size_t budget = GPUbudget(GPUid[0]); budget != SIZE_MAX) {
+        size_t evictable = 0;
+        for (auto& [kid, kp] : precom.keys)
+            for (const auto& [idx, ksk] : kp.rot_keys)
+                if (ksk.isResident() && !kp.pinned.contains(idx) && ksk.hasSnapshot())
+                    evictable += ksk.limbBytes();
+        const size_t reserved = GPUreservedBytes(GPUid[0]);
+        const size_t fixed = reserved - std::min(evictable, reserved) + reserve;
+        room = budget > fixed ? budget - fixed : 0;
+    }
     for (auto& [kid, kp] : precom.keys) {
         if (!keyID.empty() && kid != keyID)
             continue;
@@ -1083,9 +1155,10 @@ size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const 
             if (it == kp.rot_keys.end() || keep.contains(idx))
                 continue;
             if (!(it->second.isResident() && stays(idx, it->second))) {
-                if (bytes + it->second.limbBytes() > rotation_key_cache_bytes)
+                if (bytes + it->second.limbBytes() > rotation_key_cache_bytes || it->second.limbBytes() > room)
                     break;
                 bytes += it->second.limbBytes();
+                room -= room == SIZE_MAX ? 0 : it->second.limbBytes();
             }
             keep.insert(idx);
             plan.push_back(idx);
@@ -1114,7 +1187,8 @@ size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const 
         }
         // the first-needed key ends most recent, so a miss evicts the far ones first
         for (auto it = plan.rbegin(); it != plan.rend(); ++it)
-            kp.touch(*it);
+            if (kp.rot_keys.at(*it).isResident())
+                kp.touch(*it);
     }
     return issued;
 }
@@ -1129,7 +1203,7 @@ std::vector<int> ContextData::TakeRotationKeyUses() {
 }
 
 std::vector<double> ContextData::RotationKeyLoadStats() const {
-    return { key_sync_loads, key_sync_seconds, key_prefetches, key_wait_seconds };
+    return { key_sync_loads, key_sync_seconds, key_prefetches, key_wait_seconds, key_sync_bytes };
 }
 
 KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID) {

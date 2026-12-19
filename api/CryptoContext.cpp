@@ -137,6 +137,11 @@ static std::unordered_map<PKESchemeFeature, lbcrypto::PKESchemeFeature> PKESchem
 
 CryptoContextImpl<DCRTPoly>::~CryptoContextImpl() {
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
+    for (const auto& [dev, id] : this->vram_reclaimers)
+        FIDESlib::GPUremoveReclaimer(dev, id);
+    if (this->loaded && this->vram_budget_bytes != SIZE_MAX)
+        for (const int dev : this->devices)
+            FIDESlib::GPUsetBudget(dev, SIZE_MAX);
     if (this->loaded) {
         auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
         FIDESlib::CKKS::DeregisterCryptoContextGPU(context_gpu);
@@ -263,13 +268,13 @@ size_t CryptoContextImpl<DCRTPoly>::GetRotationKeyCacheResidentBytes() const {
     return context_gpu->RotationKeyCacheResidentBytes();
 }
 
-size_t CryptoContextImpl<DCRTPoly>::PrefetchRotationKeys(const std::vector<int>& indexes) {
+size_t CryptoContextImpl<DCRTPoly>::PrefetchRotationKeys(const std::vector<int>& indexes, const size_t reserve) {
     FIDESlib::CudaNvtxRange r("API");
     if (!this->loaded) {
         OPENFHE_THROW("CryptoContext not loaded to any device");
     }
     auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
-    return context_gpu->PrefetchRotationKeys(indexes);
+    return context_gpu->PrefetchRotationKeys(indexes, {}, reserve);
 }
 
 std::vector<int> CryptoContextImpl<DCRTPoly>::TakeRotationKeyUses() {
@@ -281,9 +286,68 @@ std::vector<int> CryptoContextImpl<DCRTPoly>::TakeRotationKeyUses() {
 
 std::vector<double> CryptoContextImpl<DCRTPoly>::GetRotationKeyLoadStats() const {
     if (!this->loaded)
-        return { 0, 0, 0, 0 };
+        return { 0, 0, 0, 0, 0 };
     auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
     return context_gpu->RotationKeyLoadStats();
+}
+
+// ---- VRAM budget ----
+
+void CryptoContextImpl<DCRTPoly>::SetVRAMBudget(const size_t bytes) {
+    FIDESlib::CudaNvtxRange r("API");
+    this->vram_budget_bytes = bytes;
+    if (this->loaded)
+        this->ApplyVRAMBudget();
+}
+
+size_t CryptoContextImpl<DCRTPoly>::GetVRAMBudget() const {
+    return this->vram_budget_bytes;
+}
+
+std::vector<size_t> CryptoContextImpl<DCRTPoly>::GetVRAMStats() const {
+    if (this->devices.empty())
+        return { SIZE_MAX, 0, 0 };
+    const int dev = this->devices[0];
+    return { FIDESlib::GPUbudget(dev), FIDESlib::GPUreservedBytes(dev), FIDESlib::GPUpeakReservedBytes(dev) };
+}
+
+void CryptoContextImpl<DCRTPoly>::ResetVRAMPeak() {
+    for (const int dev : this->devices)
+        FIDESlib::GPUresetPeak(dev);
+}
+
+void CryptoContextImpl<DCRTPoly>::ApplyVRAMBudget() {
+    auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
+    // the constant tables live outside the pool (cudaMalloc): the pool gets what they leave
+    const size_t tables = context_gpu->getPrecomputationsBytes();
+    const size_t budget = this->vram_budget_bytes == SIZE_MAX ? SIZE_MAX : this->vram_budget_bytes - std::min(tables, this->vram_budget_bytes);
+    for (const int dev : this->devices)
+        FIDESlib::GPUsetBudget(dev, budget);
+}
+
+size_t CryptoContextImpl<DCRTPoly>::ReclaimVRAM(const size_t bytes) {
+    size_t freed = 0;
+    // plaintexts first, least recently used first; none while an operation holds raw pointers to some
+    while (freed < bytes && this->plaintext_cache_hold == 0) {
+        uint32_t victim = 0;
+        for (auto it = this->plaintext_lru.rbegin(); it != this->plaintext_lru.rend(); ++it) {
+            if (!this->plaintext_pinned.contains(*it)) {
+                victim = *it;
+                break;
+            }
+        }
+        if (victim == 0)
+            break;
+        const size_t victim_bytes = this->plaintext_cache.at(victim).bytes;
+        if (!this->OffloadPlaintextHandle(victim))
+            break;
+        freed += victim_bytes;
+    }
+    if (freed < bytes && this->loaded) {
+        auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
+        freed += context_gpu->ReclaimCaches(bytes - freed);
+    }
+    return freed;
 }
 
 // ---- Plaintext VRAM cache ----
@@ -508,7 +572,22 @@ bool CryptoContextImpl<DCRTPoly>::OffloadCiphertextForCache(const uint32_t handl
 }
 
 void CryptoContextImpl<DCRTPoly>::EnforceCiphertextBudget(const uint32_t protect) {
-    if (this->ciphertext_cache_bytes == SIZE_MAX || this->ciphertext_resident_bytes <= this->ciphertext_cache_bytes) {
+    // bytes a device holds past the VRAM budget, after handing its idle pool memory back to CUDA
+    auto vram_over = [&]() -> size_t {
+        size_t over = 0;
+        for (const int dev : this->devices) {
+            const size_t budget = FIDESlib::GPUbudget(dev);
+            if (budget == SIZE_MAX || FIDESlib::GPUreservedBytes(dev) <= budget)
+                continue;
+            FIDESlib::GPUreleaseIdle(dev);
+            const size_t now = FIDESlib::GPUreservedBytes(dev);
+            over = std::max(over, now > budget ? now - budget : 0);
+        }
+        return over;
+    };
+    auto cache_over = [&] { return this->ciphertext_cache_bytes != SIZE_MAX && this->ciphertext_resident_bytes > this->ciphertext_cache_bytes; };
+    size_t over = vram_over();
+    if (!cache_over() && over == 0) {
         return;
     }
     // One pass, least recently used first, over a snapshot (offloading mutates the list). If
@@ -516,14 +595,17 @@ void CryptoContextImpl<DCRTPoly>::EnforceCiphertextBudget(const uint32_t protect
     // budget is smaller than the ciphertext in use -- overshoot rather than break the caller.
     const std::vector<uint32_t> candidates(this->ciphertext_lru.rbegin(), this->ciphertext_lru.rend());
     for (const uint32_t handle : candidates) {
-        if (this->ciphertext_resident_bytes <= this->ciphertext_cache_bytes) {
+        if (!cache_over() && over == 0) {
             break;
         }
         if (handle == protect || this->ciphertext_pinned.contains(handle)) {
             continue;
         }
-        this->OffloadCiphertextForCache(handle);
+        const size_t before = this->ciphertext_resident_bytes;
+        if (this->OffloadCiphertextForCache(handle))
+            over -= std::min(over, before - this->ciphertext_resident_bytes);
     }
+    vram_over();
 }
 
 // ---- Bootstrap-precomputation VRAM cache ----
@@ -599,10 +681,12 @@ void CryptoContextImpl<DCRTPoly>::LoadContext(const PublicKey<DCRTPoly>& publicK
     // Must happen before the keys below are built: a finite budget makes every rotation key
     // (including the bootstrapping ones) start as a host-RAM snapshot that loads lazily and can
     // be evicted again. Keys built without it are permanently resident.
-    c->SetRotationKeyCache(this->rotation_key_cache_bytes);
+    // A VRAM budget evicts keys and matrices under pressure, so it needs them built evictable: a finite cache limit.
+    const size_t evictable = this->vram_budget_bytes == SIZE_MAX ? SIZE_MAX : SIZE_MAX - 1;
+    c->SetRotationKeyCache(std::min(this->rotation_key_cache_bytes, evictable));
     // Same for the bootstrap precomputation: under a finite budget its matrices are built with a
     // host snapshot and offloaded right away (AddBootstrapPrecomputation below).
-    c->SetBootstrapCache(this->bootstrap_cache_bytes);
+    c->SetBootstrapCache(std::min(this->bootstrap_cache_bytes, evictable));
 
     auto& pkImpl = std::any_cast<const lbcrypto::PublicKey<lbcrypto::DCRTPoly>&>(publicKey->pimpl);
 
@@ -640,6 +724,9 @@ void CryptoContextImpl<DCRTPoly>::LoadContext(const PublicKey<DCRTPoly>& publicK
     }
 
     this->loaded = true;
+    this->ApplyVRAMBudget();
+    for (const int dev : this->devices)
+        this->vram_reclaimers.emplace_back(dev, FIDESlib::GPUaddReclaimer(dev, [this](const size_t bytes) { return this->ReclaimVRAM(bytes); }));
 }
 
 void CryptoContextImpl<DCRTPoly>::LoadPlaintext(Plaintext& pt) {

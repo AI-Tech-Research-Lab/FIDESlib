@@ -83,6 +83,15 @@ struct Precomputations {
         std::vector<int> used_order;
         std::set<int> used;
         std::vector<int> takeUses();
+
+        /** Keys an operation may still be about to read, which reclaim() leaves alone: those fetched while a
+         * RotationKeyEvictionHold is active (a fused operation launches after fetching all of them), and the last
+         * key fetched outside one (its operation may still be allocating before its launch). */
+        std::set<int> held;
+        int last = -1;
+        /** Offload least recently used keys, except pinned, held and snapshot-less ones, until `bytes` are freed.
+         * Returns the bytes offloaded. */
+        size_t reclaim(size_t bytes);
     };
 
     std::map<KeyHash, KeyPrecomputations> keys;
@@ -274,7 +283,7 @@ class ContextData {
      * goes back to host RAM, then the missing ones upload on a copy stream without blocking, and each key's first use waits
      * for its own upload only. Synchronizes the device first, so VRAM the pool hands to the uploads is idle. Pinned and
      * snapshot-less keys stay and count against the budget. Returns how many keys it started uploading. */
-    size_t PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID = {});
+    size_t PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID = {}, size_t reserve = 0);
     /** The rotation keys operations asked for since the last call, in first-use order (stored indexes). */
     std::vector<int> TakeRotationKeyUses();
     /** {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them}, cumulative. */
@@ -310,6 +319,11 @@ class ContextData {
 
     /** Offload every group that has a snapshot, now. */
     void OffloadBootstrapPrecomputation();
+    /** Make room under the VRAM budget (GPUmakeRoom): offload rotation keys, then bootstrap groups, that no queued or
+     * running operation still needs, until about `bytes` are freed. Returns the bytes offloaded. */
+    size_t ReclaimCaches(size_t bytes);
+    /** The last RotationKeyEvictionHold ended: the keys it fetched become evictable again. */
+    void endRotationHold();
     /** Sum of VRAM bytes currently held by resident groups (every slot count). */
     [[nodiscard]] size_t BootstrapCacheResidentBytes() const;
 
@@ -343,6 +357,7 @@ class ContextData {
     double key_sync_seconds = 0;
     double key_prefetches = 0;
     double key_wait_seconds = 0;
+    double key_sync_bytes = 0;
     /** Kind GetBootPrecomputation(slots) resolves to; set by BootPrecomputationScope. */
     BootPrecomputationKind boot_precomputation_kind = BootPrecomputationKind::REGULAR;
     /** @endcond */
@@ -376,7 +391,8 @@ struct RotationKeyEvictionHold {
     }
 
     ~RotationKeyEvictionHold() {
-        --cc.rotation_key_eviction_hold;
+        if (--cc.rotation_key_eviction_hold == 0)
+            cc.endRotationHold();
     }
 
     RotationKeyEvictionHold(const RotationKeyEvictionHold&) = delete;

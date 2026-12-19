@@ -9,8 +9,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <execinfo.h>
+#include <atomic>
 #include <list>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <new>
 #include <set>
 #include <string>
@@ -654,16 +657,222 @@ std::map<int, std::vector<void*>> size_to_memory[MAXG];
 // slab (e.g. a foreign cudaMalloc'd buffer freed with bytes<64K, which the coercion below
 // files into the 1024-byte bucket) simply fall inside no slab and are never trimmed --
 // exactly the original behavior.
-struct GPUSlab {
-    void* base;
-    size_t bytes; // full slab size
-};
 
-std::map<int, std::vector<GPUSlab>> slab_registry[MAXG];
+// chunk size -> slab base -> full slab size; ordered by base so a chunk finds its slab in O(log n)
+std::map<int, std::map<char*, size_t>> slab_registry[MAXG];
 
 FIDESlib::Stream s[MAXG];
 
 #define MEMPOOL true
+
+// ---- VRAM budget ----
+// vram_reserved: bytes the allocator holds from CUDA, slabs plus direct allocations; the latter are recorded by
+// pointer, as some callers free with a size other than the one they allocated.
+std::atomic<size_t> vram_reserved[MAXG];
+std::atomic<size_t> vram_peak[MAXG];
+std::atomic<size_t> vram_budget[MAXG]; // 0: no budget
+std::unordered_map<void*, size_t> direct_bytes[MAXG];
+std::mutex direct_lock[MAXG];
+std::mutex reclaim_lock;
+std::map<int, GPUreclaimer> reclaimers[MAXG];
+int next_reclaimer = 1;
+std::mutex reclaim_run_lock;
+thread_local bool in_reclaim = false;
+// reserved bytes when making room last came up short (0: it did not); the next try waits for budget/16 more
+std::atomic<size_t> room_short_at[MAXG];
+
+static void addReserved(const int device, const size_t bytes) {
+    const size_t now = vram_reserved[device].fetch_add(bytes) + bytes;
+    size_t peak = vram_peak[device].load();
+    while (now > peak && !vram_peak[device].compare_exchange_weak(peak, now)) {
+    }
+}
+
+static void recordDirect(const int device, void* ptr, const size_t bytes) {
+    {
+        std::lock_guard lock(direct_lock[device]);
+        direct_bytes[device][ptr] = bytes;
+    }
+    addReserved(device, bytes);
+}
+
+static void forgetDirect(const int device, void* ptr) {
+    size_t bytes = 0;
+    {
+        std::lock_guard lock(direct_lock[device]);
+        auto it = direct_bytes[device].find(ptr);
+        if (it == direct_bytes[device].end())
+            return;
+        bytes = it->second;
+        direct_bytes[device].erase(it);
+    }
+    vram_reserved[device].fetch_sub(bytes);
+}
+
+/// Give every slab whose slices are all back in the free lists to CUDA. Call with mempool_lock[device] held. The
+/// cudaFreeAsync goes on the pool stream, which waited for every freed slice's last user (GPUfree), so no kernel
+/// can still be using a slab it releases; CUDA's pool keeps the memory for the next cudaMallocAsync.
+static size_t releaseIdleSlabsLocked(const int device) {
+    size_t released = 0;
+    for (auto& [bytes, slabs] : slab_registry[device]) {
+        std::vector<void*>& free_limb = size_to_memory[device][bytes];
+        if (slabs.empty() || free_limb.empty())
+            continue;
+        // the slab holding p, or end() for a foreign pointer
+        auto slabOf = [&](void* p) {
+            auto it = slabs.upper_bound((char*)p);
+            if (it == slabs.begin())
+                return slabs.end();
+            --it;
+            return (char*)p < it->first + it->second ? it : slabs.end();
+        };
+        // a slab is idle when every slice carved from it is back in the free list
+        std::unordered_map<char*, size_t> free_count;
+        for (void* p : free_limb) {
+            const auto it = slabOf(p);
+            if (it != slabs.end())
+                free_count[it->first]++;
+        }
+        std::unordered_set<char*> idle;
+        for (const auto& [base, n] : free_count)
+            if (n == slabs.at(base) / bytes)
+                idle.insert(base);
+        if (idle.empty())
+            continue;
+        std::vector<void*> surviving;
+        surviving.reserve(free_limb.size());
+        for (void* p : free_limb) {
+            const auto it = slabOf(p);
+            if (it == slabs.end() || !idle.contains(it->first))
+                surviving.push_back(p);
+        }
+        free_limb = std::move(surviving);
+        for (char* base : idle) {
+            const size_t slab_bytes = slabs.at(base);
+            cudaFreeAsync(base, s[device].ptr());
+            NvtxPoolReleaseSlab(device, bytes, slab_bytes);
+            released += slab_bytes;
+            slabs.erase(base);
+        }
+    }
+    vram_reserved[device].fetch_sub(released);
+    return released;
+}
+
+static size_t releaseIdleSlabs(const int device) {
+    if (SlabPoolDisabled() || s[device].ptr() == nullptr)
+        return 0;
+    std::lock_guard lock(mempool_lock[device]);
+    return releaseIdleSlabsLocked(device);
+}
+
+/// Ask the reclaimers of `device` to evict until `want` more bytes are back with CUDA. Reclaimers only free, but the
+/// guard keeps an allocation made from inside one from reclaiming again.
+static void reclaimFor(const int device, const size_t want) {
+    if (in_reclaim || want == 0)
+        return;
+    std::vector<GPUreclaimer> fs;
+    {
+        std::lock_guard lock(reclaim_lock);
+        for (auto& [id, f] : reclaimers[device])
+            fs.push_back(f);
+    }
+    std::lock_guard run(reclaim_run_lock);
+    struct Guard {
+        Guard() { in_reclaim = true; }
+        ~Guard() { in_reclaim = false; }
+    } guard;
+    const size_t start = vram_reserved[device].load();
+    for (auto& f : fs) {
+        const size_t now = vram_reserved[device].load();
+        const size_t done = start > now ? start - now : 0;
+        if (done >= want)
+            break;
+        f(want - done);
+        releaseIdleSlabs(device);
+    }
+}
+
+size_t GPUreleaseIdle(const int device) {
+    return releaseIdleSlabs(device);
+}
+
+void GPUsetBudget(const int device, const size_t bytes) {
+    vram_budget[device] = bytes == SIZE_MAX ? 0 : std::max<size_t>(bytes, 1);
+}
+
+size_t GPUbudget(const int device) {
+    const size_t b = vram_budget[device].load();
+    return b == 0 ? SIZE_MAX : b;
+}
+
+size_t GPUreservedBytes(const int device) {
+    return vram_reserved[device].load();
+}
+
+size_t GPUpeakReservedBytes(const int device) {
+    return vram_peak[device].load();
+}
+
+void GPUresetPeak(const int device) {
+    vram_peak[device] = vram_reserved[device].load();
+}
+
+int GPUaddReclaimer(const int device, GPUreclaimer reclaim) {
+    std::lock_guard lock(reclaim_lock);
+    const int id = next_reclaimer++;
+    reclaimers[device].emplace(id, std::move(reclaim));
+    return id;
+}
+
+void GPUremoveReclaimer(const int device, const int id) {
+    std::lock_guard lock(reclaim_lock);
+    reclaimers[device].erase(id);
+}
+
+bool GPUmakeRoom(const int device, const size_t bytes) {
+    const size_t budget = vram_budget[device].load();
+    if (budget == 0)
+        return true;
+    auto fits = [&] { return vram_reserved[device].load() + bytes <= budget; };
+    if (fits()) {
+        room_short_at[device] = 0;
+        return true;
+    }
+    // over budget with nothing left to evict: retry only after budget/16 more, not on every allocation
+    const size_t short_at = room_short_at[device].load();
+    if (short_at != 0 && vram_reserved[device].load() + bytes < short_at + budget / 16)
+        return false;
+    releaseIdleSlabs(device);
+    if (!fits())
+        // evict 1/16 of the budget past the request, so the allocations right after it do not come back here at once
+        reclaimFor(device, vram_reserved[device].load() + bytes + budget / 16 - budget);
+    const bool ok = fits();
+    room_short_at[device] = ok ? 0 : std::max<size_t>(vram_reserved[device].load(), 1);
+    return ok;
+}
+
+/// cudaMallocAsync under the budget. When CUDA itself is out of memory, release everything idle (FIDESlib's slabs and
+/// CUDA's pool), evict what can be evicted, and retry once.
+static cudaError_t reserveFromCuda(const int device, void** ptr, const size_t bytes, cudaStream_t stream) {
+    GPUmakeRoom(device, bytes);
+    cudaError_t err = cudaMallocAsync(ptr, bytes, stream);
+    if (err != cudaErrorMemoryAllocation)
+        return err;
+    cudaGetLastError();
+    releaseIdleSlabs(device);
+    const size_t budget = vram_budget[device].load();
+    reclaimFor(device, bytes + (budget ? budget / 16 : bytes));
+    int current;
+    cudaGetDevice(&current);
+    cudaSetDevice(device);
+    cudaDeviceSynchronize();
+    cudaMemPool_t mp;
+    cudaDeviceGetDefaultMemPool(&mp, device);
+    cudaMemPoolTrimTo(mp, 0);
+    cudaSetDevice(current);
+    return cudaMallocAsync(ptr, bytes, stream);
+}
 
 // void* GPUmalloc(int id, int bytes, cudaStream_t stream, FIDESlib::CKKS::Context& cc) {
 void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
@@ -686,7 +895,8 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
     }
     if (SlabPoolDisabled()) {
         SelectAllocatorStreamDevice(device, stream);
-        CheckAllocatorCuda(cudaMallocAsync(&ptr, bytes, stream), "cudaMallocAsync");
+        CheckAllocatorCuda(reserveFromCuda(device, &ptr, bytes, stream), "cudaMallocAsync");
+        recordDirect(device, ptr, bytes);
         return ptr;
     }
 #if MEMPOOL
@@ -702,11 +912,12 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
         }
         CudaCheckErrorModNoSync;
         if (free_limb.empty()) {
-            uint64_t* base;
-            cudaMallocAsync(&base, slab_bytes, s[device].ptr());
+            void* base;
+            CheckAllocatorCuda(reserveFromCuda(device, &base, slab_bytes, s[device].ptr()), "cudaMallocAsync");
+            addReserved(device, slab_bytes);
 
             mempool_lock[device].lock();
-            slab_registry[device][bytes].push_back(GPUSlab{ (void*)base, slab_bytes });
+            slab_registry[device][bytes].emplace((char*)base, slab_bytes);
             for (uint64_t i = 0; i < slab_bytes; i += bytes) {
                 free_limb.emplace_back(((char*)base) + i);
             }
@@ -735,7 +946,8 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
 
 #endif
     // std::cout << bytes << std::endl;
-    cudaMallocAsync(&ptr, bytes, 0);
+    CheckAllocatorCuda(reserveFromCuda(device, &ptr, bytes, 0), "cudaMallocAsync");
+    recordDirect(device, ptr, bytes);
 
     return ptr;
 }
@@ -747,6 +959,7 @@ void GPUfree(void* ptr, int device, int bytes, cudaStream_t stream, bool cache) 
         if (ptr != nullptr) {
             SelectAllocatorStreamDevice(device, stream);
             CheckAllocatorCuda(cudaFreeAsync(ptr, stream), "cudaFreeAsync");
+            forgetDirect(device, ptr);
         }
         return;
     }
@@ -784,6 +997,7 @@ void GPUfree(void* ptr, int device, int bytes, cudaStream_t stream, bool cache) 
 #endif
 
     cudaFreeAsync(ptr, stream);
+    forgetDirect(device, ptr);
 }
 
 void GPUtrim(int device) {
@@ -804,69 +1018,10 @@ void GPUtrim(int device) {
     // cudaFreeAsync below cannot race a kernel still using a slab we are about to release.
     cudaStreamSynchronize(s[device].ptr());
 
-    mempool_lock[device].lock();
-    for (auto& [bytes, slabs] : slab_registry[device]) {
-        std::vector<void*>& free_limb = size_to_memory[device][bytes];
-        if (slabs.empty()) {
-            continue;
-        }
-
-        // A slab is fully idle iff every slice we carved from it is back in the free list.
-        // Count the free slices that fall inside each slab; foreign pointers match no slab.
-        // binary search over sorted slab bases (one-chunk slabs make the linear scan quadratic)
-        std::vector<size_t> order(slabs.size());
-        for (size_t i = 0; i < order.size(); ++i)
-            order[i] = i;
-        std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return (char*)slabs[x].base < (char*)slabs[y].base; });
-        auto slabOf = [&](void* p) -> long {
-            auto it = std::upper_bound(order.begin(), order.end(), (char*)p,
-                                       [&](char* q, size_t i) { return q < (char*)slabs[i].base; });
-            if (it == order.begin())
-                return -1;
-            const size_t i = *(it - 1);
-            return (char*)p < (char*)slabs[i].base + slabs[i].bytes ? (long)i : -1;
-        };
-        std::vector<size_t> freeCount(slabs.size(), 0);
-        for (void* p : free_limb) {
-            const long i = slabOf(p);
-            if (i >= 0)
-                freeCount[i]++;
-        }
-
-        std::vector<bool> freed(slabs.size(), false);
-        bool any = false;
-        for (size_t i = 0; i < slabs.size(); ++i) {
-            if (freeCount[i] == slabs[i].bytes / bytes) {
-                cudaFreeAsync(slabs[i].base, s[device].ptr());
-                NvtxPoolReleaseSlab(device, bytes, slabs[i].bytes);
-                freed[i] = true;
-                any = true;
-            }
-        }
-        if (!any) {
-            continue;
-        }
-
-        // Drop the freed slabs' slices from the free list and the slabs from the registry.
-        std::vector<void*> survivingChunks;
-        survivingChunks.reserve(free_limb.size());
-        for (void* p : free_limb) {
-            const long i = slabOf(p);
-            if (i < 0 || !freed[i]) {
-                survivingChunks.push_back(p);
-            }
-        }
-        free_limb = std::move(survivingChunks);
-
-        std::vector<GPUSlab> survivingSlabs;
-        for (size_t i = 0; i < slabs.size(); ++i) {
-            if (!freed[i]) {
-                survivingSlabs.push_back(slabs[i]);
-            }
-        }
-        slabs = std::move(survivingSlabs);
+    {
+        std::lock_guard lock(mempool_lock[device]);
+        releaseIdleSlabsLocked(device);
     }
-    mempool_lock[device].unlock();
 
     // The cudaFreeAsync calls above only return slabs to the async-malloc pool; because the
     // pool's release threshold is pinned to UINT64_MAX at context creation (see
@@ -892,9 +1047,9 @@ std::vector<GPUPoolBucketStats> GPUmemoryPoolStats(int device) {
     for (const auto& [bytes, slabs] : slab_registry[device]) {
         size_t reserved = 0;
         size_t total = 0;
-        for (const auto& slab : slabs) {
-            reserved += slab.bytes;
-            total += slab.bytes / static_cast<size_t>(bytes);
+        for (const auto& [base, slab_bytes] : slabs) {
+            reserved += slab_bytes;
+            total += slab_bytes / static_cast<size_t>(bytes);
         }
         const size_t free = size_to_memory[device][bytes].size();
         result.push_back(GPUPoolBucketStats{ static_cast<size_t>(bytes), slabs.size(), reserved, total, free, total >= free ? total - free : 0 });

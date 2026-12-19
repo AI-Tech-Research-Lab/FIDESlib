@@ -172,6 +172,32 @@ struct GPUPoolBucketStats {
 /// Intended for profiling only; it does not allocate, free, or trim any buffer.
 std::vector<GPUPoolBucketStats> GPUmemoryPoolStats(int device);
 
+/// @name VRAM budget
+/// One limit on what FIDESlib's allocator holds from CUDA on a device: slabs and direct allocations, whatever they
+/// hold (cached keys, bootstrap matrices, plaintexts, ciphertexts or an operation's temporaries). An allocation that
+/// would exceed it first hands idle slabs back to CUDA, then asks the registered reclaimers to evict cached data that
+/// no queued or running operation still needs. The limit is soft: when nothing more can be evicted, the allocation
+/// goes ahead. When CUDA itself runs out, everything idle is released and evictable data evicted before one retry,
+/// budget or not.
+/// @{
+/// Set the budget in bytes (SIZE_MAX: none, the default).
+void GPUsetBudget(int device, size_t bytes);
+size_t GPUbudget(int device);
+/// Bytes the allocator holds from CUDA now, and their peak since the last GPUresetPeak().
+size_t GPUreservedBytes(int device);
+size_t GPUpeakReservedBytes(int device);
+void GPUresetPeak(int device);
+/// Evicts cached data on one device until about `bytes` are freed, touching only what no queued or running operation
+/// needs; returns the bytes it evicted. Contexts register one with GPUaddReclaimer.
+using GPUreclaimer = std::function<size_t(size_t bytes)>;
+int GPUaddReclaimer(int device, GPUreclaimer reclaim);
+void GPUremoveReclaimer(int device, int id);
+/// Make room under the budget for `bytes` more. Returns whether they now fit; true without a budget.
+bool GPUmakeRoom(int device, size_t bytes);
+/// Hand idle slabs back to CUDA (stream-ordered, no host sync); returns their bytes.
+size_t GPUreleaseIdle(int device);
+/// @}
+
 /// @brief A host-side table of `rows` x `n` 64-bit words in one buffer, page-locked when the
 /// driver allows it (falling back to ordinary memory otherwise). Host->device copies from a
 /// pinned buffer are plain DMA at full PCIe bandwidth -- several times what the staged copy

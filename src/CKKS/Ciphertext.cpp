@@ -568,6 +568,11 @@ void Ciphertext::offload() {
         state.raw.moduli[i] = cc.prime.at(i).p;
     }
 
+    // key-switch scratch (special, decomposition and digit limbs) goes too: store() keeps none of it, and it regrows on demand
+    c0.freeSpecialLimbs();
+    c1.freeSpecialLimbs();
+    c0.freeDecompDigitGPU();
+    c1.freeDecompDigitGPU();
     c0.freeGPU();
     c1.freeGPU();
 

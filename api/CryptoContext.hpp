@@ -75,6 +75,22 @@ template <> class CryptoContextImpl<DCRTPoly> {
     void SetGPUPlaintextEncoding(bool enable);
     bool GetGPUPlaintextEncoding() const;
 
+    // ---- VRAM budget ----
+
+    /// @brief One VRAM limit for everything this context keeps on its devices: rotation keys, bootstrap matrices,
+    /// plaintexts, ciphertexts and the temporaries of the operation running. Applied to each device, less the constant
+    /// tables allocated when the context is created. An allocation that would exceed it first hands idle pool memory
+    /// back to CUDA, then evicts least recently used plaintexts, rotation keys and bootstrap matrices that no running
+    /// operation needs; ciphertexts over it are evicted on the next LoadCiphertext(). The budget is soft: it
+    /// overshoots only when nothing is left to evict. Set it BEFORE LoadContext(), so that keys and bootstrap matrices
+    /// are built evictable (with host snapshots). SIZE_MAX (the default): no budget. Per-cache limits (Set*Cache)
+    /// still apply under it.
+    void SetVRAMBudget(size_t bytes);
+    size_t GetVRAMBudget() const;
+    /// @brief {budget, bytes held from CUDA, their peak since ResetVRAMPeak()} on the context's first device.
+    std::vector<size_t> GetVRAMStats() const;
+    void ResetVRAMPeak();
+
     // ---- Rotation-key VRAM cache ----
 
     /// @brief Cap the VRAM spent on rotation keys to `bytes`, offloading the least recently
@@ -107,10 +123,11 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// @brief Upload and download rotation keys ahead of use: `indexes` (as TakeRotationKeyUses() returns them) is the order the next
     /// operations want them in; the prefix that fits the budget stays or starts uploading on a copy stream, every other resident key
     /// goes back to host RAM. A key's first use waits for its own upload only. Synchronizes the device first. Returns the uploads started.
-    size_t PrefetchRotationKeys(const std::vector<int>& indexes);
+    /// Under a VRAM budget the prefix also leaves `reserve` bytes free, for what the next operations allocate.
+    size_t PrefetchRotationKeys(const std::vector<int>& indexes, size_t reserve = 0);
     /// @brief The rotation keys operations asked for since the last call, in first-use order.
     std::vector<int> TakeRotationKeyUses();
-    /// @brief {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them}, cumulative.
+    /// @brief {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them, bytes loaded synchronously}, cumulative.
     std::vector<double> GetRotationKeyLoadStats() const;
 
     // ---- Plaintext VRAM cache ----
@@ -464,6 +481,10 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// @brief Rotation-key VRAM budget in bytes, applied to the GPU context in LoadContext();
     /// SIZE_MAX means unlimited. See SetRotationKeyCache().
     size_t rotation_key_cache_bytes = SIZE_MAX;
+    /// @brief VRAM budget in bytes, SIZE_MAX for none. See SetVRAMBudget().
+    size_t vram_budget_bytes = SIZE_MAX;
+    /// @brief {device, id} of the allocator reclaimers LoadContext() registered.
+    std::vector<std::pair<int, int>> vram_reclaimers;
     /// @brief Bootstrap-precomputation VRAM budget in bytes, applied to the GPU context in
     /// LoadContext(); SIZE_MAX means unlimited. See SetBootstrapCache().
     size_t bootstrap_cache_bytes = SIZE_MAX;
@@ -608,6 +629,11 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// operation path: operations hold raw pointers to device ciphertexts across fetches, so
     /// eviction is only safe before an operation has taken any of them.
     void EnforceCiphertextBudget(uint32_t protect = 0);
+    /// @brief Set the allocator budget of every device from vram_budget_bytes.
+    void ApplyVRAMBudget();
+    /// @brief The allocator's reclaimer: evict plaintexts (unless an operation holds them), then rotation keys and
+    /// bootstrap matrices no operation needs, until about `bytes` are freed. Returns the bytes evicted.
+    size_t ReclaimVRAM(size_t bytes);
 
     uint32_t RegisterDevicePlaintext(std::shared_ptr<void>&& p);
     uint32_t RegisterDeviceCiphertext(std::shared_ptr<void>&& c);

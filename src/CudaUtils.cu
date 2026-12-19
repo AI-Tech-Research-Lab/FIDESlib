@@ -3,6 +3,7 @@
 //
 
 #include "CudaUtils.cuh"
+#include <algorithm>
 #include <cassert>
 #include <cctype>
 #include <cstdio>
@@ -668,7 +669,8 @@ FIDESlib::Stream s[MAXG];
 void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
     void* ptr = nullptr;
 
-    uint64_t MBs = 1024;
+    // one chunk per slab from 64 KiB up, so GPUtrim can return every freed limb to CUDA
+    uint64_t slab_bytes = 0;
 
     if (bytes < 64 * 1024) {
         int next_pow2 = 1024;
@@ -677,7 +679,10 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
         }
         bytes = next_pow2;
         cache = true;
-        MBs = bytes / 1024;
+        slab_bytes = (uint64_t)bytes * 1024;   // small chunks keep FIDESlib's 1024 per slab
+    }
+    if (slab_bytes == 0) {
+        slab_bytes = (uint64_t)bytes;
     }
     if (SlabPoolDisabled()) {
         SelectAllocatorStreamDevice(device, stream);
@@ -698,15 +703,15 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
         CudaCheckErrorModNoSync;
         if (free_limb.empty()) {
             uint64_t* base;
-            cudaMallocAsync(&base, MBs * 1024 * 1024, s[device].ptr());
+            cudaMallocAsync(&base, slab_bytes, s[device].ptr());
 
             mempool_lock[device].lock();
-            slab_registry[device][bytes].push_back(GPUSlab{ (void*)base, MBs * 1024 * 1024 });
-            for (uint32_t i = 0; i < MBs * 1024 * 1024; i += bytes) {
+            slab_registry[device][bytes].push_back(GPUSlab{ (void*)base, slab_bytes });
+            for (uint64_t i = 0; i < slab_bytes; i += bytes) {
                 free_limb.emplace_back(((char*)base) + i);
             }
             // Keep the pool NVTX lifetime in sync with the memory actually reserved for this chunk size.
-            NvtxPoolRecordSlab(device, bytes, MBs * 1024 * 1024);
+            NvtxPoolRecordSlab(device, bytes, slab_bytes);
             mempool_lock[device].unlock();
         }
         CudaCheckErrorModNoSync;
@@ -808,15 +813,24 @@ void GPUtrim(int device) {
 
         // A slab is fully idle iff every slice we carved from it is back in the free list.
         // Count the free slices that fall inside each slab; foreign pointers match no slab.
+        // binary search over sorted slab bases (one-chunk slabs make the linear scan quadratic)
+        std::vector<size_t> order(slabs.size());
+        for (size_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return (char*)slabs[x].base < (char*)slabs[y].base; });
+        auto slabOf = [&](void* p) -> long {
+            auto it = std::upper_bound(order.begin(), order.end(), (char*)p,
+                                       [&](char* q, size_t i) { return q < (char*)slabs[i].base; });
+            if (it == order.begin())
+                return -1;
+            const size_t i = *(it - 1);
+            return (char*)p < (char*)slabs[i].base + slabs[i].bytes ? (long)i : -1;
+        };
         std::vector<size_t> freeCount(slabs.size(), 0);
         for (void* p : free_limb) {
-            for (size_t i = 0; i < slabs.size(); ++i) {
-                char* base = (char*)slabs[i].base;
-                if ((char*)p >= base && (char*)p < base + slabs[i].bytes) {
-                    freeCount[i]++;
-                    break;
-                }
-            }
+            const long i = slabOf(p);
+            if (i >= 0)
+                freeCount[i]++;
         }
 
         std::vector<bool> freed(slabs.size(), false);
@@ -837,18 +851,8 @@ void GPUtrim(int device) {
         std::vector<void*> survivingChunks;
         survivingChunks.reserve(free_limb.size());
         for (void* p : free_limb) {
-            bool drop = false;
-            for (size_t i = 0; i < slabs.size(); ++i) {
-                if (!freed[i]) {
-                    continue;
-                }
-                char* base = (char*)slabs[i].base;
-                if ((char*)p >= base && (char*)p < base + slabs[i].bytes) {
-                    drop = true;
-                    break;
-                }
-            }
-            if (!drop) {
+            const long i = slabOf(p);
+            if (i < 0 || !freed[i]) {
                 survivingChunks.push_back(p);
             }
         }

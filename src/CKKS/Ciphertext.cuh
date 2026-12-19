@@ -41,8 +41,16 @@ class Ciphertext {
     /** @brief Host-resident snapshot of a ciphertext evicted from VRAM via offload(). */
     struct OffloadedState {
         RawCipherText raw;
+        /** The asynchronous path (one GPU, 64-bit limbs): `limbs` rows of c0 then of c1, N words each, in pinned memory. */
+        PinnedBuffer rows;
+        int limbs = 0;
         bool present = false;
     };
+
+    /** offload()/reload() without a host sync: copies on the limbs' streams through pinned memory. False when the
+     * ciphertext does not qualify (several GPUs, 32-bit limbs, no pinned memory); the synchronous path runs instead. */
+    bool offloadAsync();
+    bool reloadAsync();
 
     OffloadedState state;
 

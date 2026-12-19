@@ -1071,6 +1071,75 @@ int GetTargetThreads(int id) {
     return GPUprop[id].multiProcessorCount * GPUprop[id].maxThreadsPerMultiProcessor;
 }
 
+namespace {
+// free pinned buffers by size in words, each with the event of its last copy (shortcut: never shrinks; it peaks at the
+// most ciphertext data offloaded at once, as the pageable copies did)
+std::mutex pinned_lock;
+std::map<size_t, std::vector<std::pair<uint64_t*, cudaEvent_t>>> pinned_free;
+} // namespace
+
+PinnedBuffer::PinnedBuffer(const size_t words) : n(words) {
+    if (words == 0)
+        return;
+    {
+        std::lock_guard lock(pinned_lock);
+        auto& list = pinned_free[words];
+        for (auto it = list.begin(); it != list.end(); ++it) {
+            if (it->second == nullptr || cudaEventQuery(it->second) == cudaSuccess) {
+                p = it->first;
+                done = it->second;
+                list.erase(it);
+                return;
+            }
+        }
+    }
+    cudaGetLastError();
+    if (cudaHostAlloc(reinterpret_cast<void**>(&p), words * sizeof(uint64_t), cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        p = nullptr;
+    }
+}
+
+PinnedBuffer::~PinnedBuffer() {
+    release();
+}
+
+void PinnedBuffer::release() {
+    if (p != nullptr) {
+        std::lock_guard lock(pinned_lock);
+        pinned_free[n].emplace_back(p, done);
+    } else if (done != nullptr) {
+        cudaEventDestroy(done);
+    }
+    p = nullptr;
+    done = nullptr;
+}
+
+PinnedBuffer::PinnedBuffer(PinnedBuffer&& o) noexcept
+: p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)), done(std::exchange(o.done, nullptr)) {
+}
+
+PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& o) noexcept {
+    if (this != &o) {
+        release();
+        p = std::exchange(o.p, nullptr);
+        n = std::exchange(o.n, 0);
+        done = std::exchange(o.done, nullptr);
+    }
+    return *this;
+}
+
+void PinnedBuffer::record(cudaStream_t stream) {
+    if (done == nullptr)
+        cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
+    cudaEventRecord(done, stream);
+}
+
+void PinnedBuffer::wait(cudaStream_t stream) const {
+    if (done != nullptr)
+        cudaStreamWaitEvent(stream, done);
+}
+
 HostRows::HostRows(const size_t rows_, const size_t n_) : nrows(rows_), n(n_) {
     const size_t bytes = nrows * n * sizeof(uint64_t);
     if (bytes == 0)

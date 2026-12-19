@@ -1204,6 +1204,10 @@ std::vector<int> ContextData::TakeRotationKeyUses() {
     return out;
 }
 
+std::vector<double> ContextData::CiphertextTransferStats() const {
+    return { ct_offloads, ct_offload_seconds, ct_reloads, ct_reload_seconds, ct_offload_bytes };
+}
+
 std::vector<double> ContextData::RotationKeyLoadStats() const {
     return { key_sync_loads, key_sync_seconds, key_prefetches, key_wait_seconds, key_sync_bytes };
 }

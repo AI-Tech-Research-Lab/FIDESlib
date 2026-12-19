@@ -130,6 +130,8 @@ template <> class CryptoContextImpl<DCRTPoly> {
     std::vector<int> TakeRotationKeyUses();
     /// @brief {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them, bytes loaded synchronously}, cumulative.
     std::vector<double> GetRotationKeyLoadStats() const;
+    /// @brief {ciphertext offloads to host RAM, their seconds, reloads, their seconds, bytes offloaded}, cumulative.
+    std::vector<double> GetCiphertextTransferStats() const;
 
     // ---- Plaintext VRAM cache ----
 

@@ -205,6 +205,39 @@ size_t GPUidleBytes(int device);
 /// pinned buffer are plain DMA at full PCIe bandwidth -- several times what the staged copy
 /// from pageable memory reaches -- which is what the VRAM caches reload their snapshots from.
 /// A copy from it is asynchronous, so the buffer must outlive it.
+/** Pinned host memory for asynchronous copies between host and device, from a pool reused by size. It carries the event
+ * of the last copy recorded on it: wait() orders a stream after that copy, and a buffer handed back to the pool is reused
+ * only once the event has completed. Empty when pinning fails; callers then copy synchronously. */
+class PinnedBuffer {
+  public:
+    PinnedBuffer() = default;
+    explicit PinnedBuffer(size_t words);
+    ~PinnedBuffer();
+    PinnedBuffer(PinnedBuffer&& o) noexcept;
+    PinnedBuffer& operator=(PinnedBuffer&& o) noexcept;
+    PinnedBuffer(const PinnedBuffer&) = delete;
+    PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+
+    [[nodiscard]] uint64_t* data() const {
+        return p;
+    }
+
+    explicit operator bool() const {
+        return p != nullptr;
+    }
+
+    /** Mark the copies enqueued on `stream` so far as the last ones touching the buffer. */
+    void record(cudaStream_t stream);
+    /** Make `stream` wait for the copies marked by record(). */
+    void wait(cudaStream_t stream) const;
+
+  private:
+    void release();
+    uint64_t* p = nullptr;
+    size_t n = 0;
+    cudaEvent_t done = nullptr;
+};
+
 class HostRows {
   public:
     HostRows() = default;

@@ -288,6 +288,8 @@ class ContextData {
     std::vector<int> TakeRotationKeyUses();
     /** {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them}, cumulative. */
     [[nodiscard]] std::vector<double> RotationKeyLoadStats() const;
+    /** {ciphertext offloads, their seconds, reloads, their seconds, bytes offloaded}, cumulative. */
+    [[nodiscard]] std::vector<double> CiphertextTransferStats() const;
     /** }@ */
 
     /** @name Bootstrap-precomputation VRAM cache
@@ -358,6 +360,12 @@ class ContextData {
     double key_prefetches = 0;
     double key_wait_seconds = 0;
     double key_sync_bytes = 0;
+    /** CiphertextTransferStats() counters, bumped by Ciphertext::offload() and reload(). */
+    double ct_offloads = 0;
+    double ct_offload_seconds = 0;
+    double ct_reloads = 0;
+    double ct_reload_seconds = 0;
+    double ct_offload_bytes = 0;
     /** Kind GetBootPrecomputation(slots) resolves to; set by BootPrecomputationScope. */
     BootPrecomputationKind boot_precomputation_kind = BootPrecomputationKind::REGULAR;
     /** @endcond */

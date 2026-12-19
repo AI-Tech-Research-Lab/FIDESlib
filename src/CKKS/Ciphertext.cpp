@@ -7,6 +7,7 @@
 #include "CKKS/KeySwitchingKey.cuh"
 #include "CKKS/Plaintext.cuh"
 #include "LimbUtils.cuh"
+#include <chrono>
 #include <complex>
 #include <omp.h>
 #include <stdexcept>
@@ -557,6 +558,14 @@ void Ciphertext::offload() {
     }
     CKKS::SetCurrentContext(cc_);
     assert(!c0.isModUp() && !c1.isModUp());
+    const auto t0 = std::chrono::steady_clock::now();
+    if (offloadAsync()) {
+        state.present = true;
+        cc_->ct_offloads += 1;
+        cc_->ct_offload_bytes += 2.0 * state.limbs * cc.N * sizeof(uint64_t);
+        cc_->ct_offload_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return;
+    }
 
     state.raw = RawCipherText{};
     store(state.raw);
@@ -577,6 +586,9 @@ void Ciphertext::offload() {
     c1.freeGPU();
 
     state.present = true;
+    cc_->ct_offloads += 1;
+    cc_->ct_offload_bytes += 2.0 * state.raw.numRes * cc.N * sizeof(uint64_t);
+    cc_->ct_offload_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void Ciphertext::reload() {
@@ -585,9 +597,78 @@ void Ciphertext::reload() {
         return;
     }
     CKKS::SetCurrentContext(cc_);
+    const auto t0 = std::chrono::steady_clock::now();
     state.present = false;
-    load(state.raw);
-    state.raw = RawCipherText{};
+    if (!reloadAsync()) {
+        load(state.raw);
+        state.raw = RawCipherText{};
+    }
+    cc_->ct_reloads += 1;
+    cc_->ct_reload_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+bool Ciphertext::offloadAsync() {
+    const int limbs = c0.getLevel() + 1;
+    if (cc.GPUid.size() != 1 || limbs <= 0 || c1.getLevel() + 1 != limbs)
+        return false;
+    for (RNSPoly* poly : { &c0, &c1 })
+        for (int i = 0; i < limbs; ++i)
+            if (poly->GPU[0].limb.at(cc.limbGPUid[i].y).index() != U64)
+                return false;
+    PinnedBuffer rows(2 * static_cast<size_t>(limbs) * cc.N);
+    if (!rows)
+        return false;
+    size_t r = 0;
+    for (RNSPoly* poly : { &c0, &c1 }) {
+        for (int i = 0; i < limbs; ++i, ++r) {
+            auto& limb = std::get<U64>(poly->GPU[0].limb[cc.limbGPUid[i].y]);
+            assert(limb.v.size == static_cast<int>(cc.N));
+            cudaMemcpyAsync(rows.data() + r * cc.N, limb.v.data, cc.N * sizeof(uint64_t), cudaMemcpyDeviceToHost, limb.stream.ptr());
+        }
+    }
+    // one event after every copy, on c0's partition stream; the frees below are ordered after the copies on the limb streams
+    Stream& s0 = c0.GPU[0].s;
+    for (RNSPoly* poly : { &c0, &c1 })
+        for (auto& limb : poly->GPU[0].limb)
+            s0.wait(STREAM(limb));
+    rows.record(s0.ptr());
+    // key-switch scratch (special, decomposition and digit limbs) goes too: the copy keeps none of it, and it regrows on demand
+    c0.freeSpecialLimbs();
+    c1.freeSpecialLimbs();
+    c0.freeDecompDigitGPU();
+    c1.freeDecompDigitGPU();
+    c0.freeGPU();
+    c1.freeGPU();
+    state.rows = std::move(rows);
+    state.limbs = limbs;
+    return true;
+}
+
+bool Ciphertext::reloadAsync() {
+    if (!state.rows)
+        return false;
+    const int limbs = state.limbs;
+    size_t r = 0;
+    for (RNSPoly* poly : { &c0, &c1 }) {
+        if (poly->getLevel() < limbs - 1)
+            poly->grow(limbs - 1, false);
+        if (poly->getLevel() > limbs - 1)
+            poly->dropToLevel(limbs - 1);
+        for (int i = 0; i < limbs; ++i, ++r) {
+            auto& limb = std::get<U64>(poly->GPU[0].limb[cc.limbGPUid[i].y]);
+            state.rows.wait(limb.stream.ptr());
+            limb.load_convert(state.rows.data() + r * cc.N, cc.N);
+        }
+    }
+    // the buffer goes back to the pool, reused only after these uploads
+    Stream& s0 = c0.GPU[0].s;
+    for (RNSPoly* poly : { &c0, &c1 })
+        for (auto& limb : poly->GPU[0].limb)
+            s0.wait(STREAM(limb));
+    state.rows.record(s0.ptr());
+    state.rows = PinnedBuffer{};
+    state.limbs = 0;
+    return true;
 }
 
 bool Ciphertext::isOffloaded() const {
@@ -1373,7 +1454,7 @@ int32_t Ciphertext::getLevel() const {
     if (state.present) {
         // Answer from the offloaded snapshot without forcing a reload: getLevel() is
         // const, and the level is already known (state.raw.numRes = level + 1).
-        return state.raw.numRes - 1;
+        return (state.rows ? state.limbs : state.raw.numRes) - 1;
     }
     assert(c0.getLevel() == c1.getLevel());
     return c0.getLevel();

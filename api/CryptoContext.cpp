@@ -284,6 +284,13 @@ std::vector<int> CryptoContextImpl<DCRTPoly>::TakeRotationKeyUses() {
     return context_gpu->TakeRotationKeyUses();
 }
 
+std::vector<double> CryptoContextImpl<DCRTPoly>::GetCiphertextTransferStats() const {
+    if (!this->loaded)
+        return { 0, 0, 0, 0, 0 };
+    auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
+    return context_gpu->CiphertextTransferStats();
+}
+
 std::vector<double> CryptoContextImpl<DCRTPoly>::GetRotationKeyLoadStats() const {
     if (!this->loaded)
         return { 0, 0, 0, 0, 0 };

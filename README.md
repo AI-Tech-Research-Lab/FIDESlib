@@ -8,10 +8,11 @@ This fork is based on FIDESlib `v2.2.0`.
   `EvalSumCols` to the GPU backend.
 - [**Plaintext encoding and ciphertext copies**](#plaintext-encoding-and-ciphertext-copies)
   moves per-limb encoding work to the GPU by default and orders device copies without host waits.
-- [**VRAM budgets and offload**](#vram-budgets-and-offload) covers automatic eviction and reload,
-  shared and per-cache limits, [graph-based prefetch](#memory-planner) and [memory stats](#memory-diagnostics).
-- [**GPU allocation and profiling**](#gpu-allocation-and-profiling) covers configurable slab sizes, pool trimming,
-  the auxiliary polynomial cache, direct CUDA allocation and opt-in NVTX timelines.
+- [**VRAM budgets and offload**](#vram-budgets-and-offload) adds host offload, on-demand reload
+  and separate budgets for ciphertexts, plaintexts, rotation keys and bootstrap matrices.
+- [**GPU allocation and profiling**](#gpu-allocation-and-profiling) adds explicit pool trimming,
+  a switch to use CUDA's allocator directly, an auxiliary polynomial cache limit and opt-in NVTX
+  memory timelines.
 - [**Multi-GPU changes**](#multi-gpu-changes) defaults to NCCL and fixes device indexing,
   buffer lifetimes and sparse-bootstrap handling.
 - [**CUDA error handling**](#cuda-error-handling) reports fatal CUDA errors to stderr and exits
@@ -57,123 +58,22 @@ See the [changelog](CHANGES.md).
 
 ## VRAM budgets and offload
 
-| Goal | What to set |
-| --- | --- |
-| Keep the default behavior | Nothing. Keys and bootstrap matrices start resident. Allocations can fail when VRAM fills up. |
-| Evict and reload automatically | Set a shared budget on one GPU, individual cache limits, or both. Ordinary calls load objects on demand. |
-| Anticipate transfers in repeated code | Add the [memory planner](#memory-planner) around a stable sequence of operations. |
+Use `SetCiphertextCache`, `SetPlaintextCache`, `SetRotationKeyCache` and `SetBootstrapCache`
+to set soft budgets in bytes. The default `SIZE_MAX` is unlimited. Configure finite rotation-key
+and bootstrap budgets before `LoadContext()` so FIDESlib keeps host snapshots for reload.
+The active working set and pinned objects can exceed a budget temporarily. The
+`Get*CacheResidentBytes()` accessors report current residency.
 
-### Set a budget
-
-After generating keys, set the limits **before `LoadContext()`**. This keeps
-host copies of rotation keys and bootstrap matrices so they can be evicted.
-For example, target 12 GiB including a 512 MiB margin, leaving 11.5 GiB usable.
-
-```cpp
-cc->SetVRAMBudget(12ull << 30, 512ull << 20);
-// Optional per-cache cap, in bytes.
-cc->SetRotationKeyCache(4ull << 30);
-cc->LoadContext(keys.publicKey);
-```
-
-Continue with your usual FIDESlib calls. The four optional caps are
-`SetRotationKeyCache`, `SetBootstrapCache`, `SetPlaintextCache` and
-`SetCiphertextCache`. Each limits its own cache without reserving space.
-Their sum can exceed the shared budget. `SetVRAMBudget(SIZE_MAX)` removes
-only the shared limit. Setting a limit later cannot recover missing host copies.
-
-**Limits are soft.** Leave room for pinned objects, all inputs, outputs and
-temporary buffers of one operation, plus CUDA overhead and idle slabs.
-Host snapshots also require RAM. See [GPU allocation](#gpu-allocation-and-profiling)
-to adjust slab size and auxiliary polynomial reuse independently.
-
-### Memory planner
-
-After loading the context, wrap a repeated layer, batch or epoch in a named
-execution. Here `RunLayer` stands for your existing computation using `cc`.
-
-```cpp
-cc->EnableMemoryPlanner();  // Prefetch
-for (auto& batch : batches) {
-    auto pass = cc->Execution("layer");
-    RunLayer(batch);
-    pass.Finish();
-    const auto stats = cc->GetMemoryPlannerStats("layer");
-    std::cout << stats.replayed << " " << stats.last.prefetches
-              << " " << stats.fallback << '\n';
-}
-```
-
-The first pass records accesses. Later passes can evict after the last use
-and start reloads as early as capacity and dependencies allow. Scheduling
-uses graph steps, independent of elapsed time. The computation runs every pass.
-The planner recognizes keys, bootstrap blocks, plaintexts and regular
-ciphertexts automatically. A scope without `Finish()` discards its recording.
-
-- The planner stays off until enabled. `EnableMemoryPlanner()` selects
-  `Prefetch` for asynchronous transfers on one GPU with 64-bit limbs.
-  Use `cc->EnableMemoryPlanner(fideslib::PlannerMode::NextUse)` for predictive
-  eviction with on-demand loads. `Trace` records only.
-- Check `stats.replayed`, `stats.effectiveMode` and `stats.fallback`. For
-  `sequence changed`, give each stable sequence its own name or wrap a smaller
-  block.
-- Events and workspace allocations are recorded in host RAM with no fixed
-  count limit. Reuse the same name across passes to replace the previous
-  trace. Call `cc->ClearExecutionPlans()` between runs to release stored plans.
-- `cc->DisableMemoryPlanner()` keeps the cache contents and limits. Calls
-  outside a named execution use on-demand caching.
-
-### Memory diagnostics
-
-With a loaded single-GPU context, measure any interval with or without the planner.
-
-```cpp
-cc->ResetMemoryStats();
-RunEpoch();
-const auto m = cc->GetMemoryStats();
-std::cout << m.peakOperation << " peaked at " << m.peakTrackedBytes << " bytes\n";
-std::cout << "Over budget by up to " << m.peakBudgetExcess << " bytes\n";
-std::cout << "Uploaded " << m.h2dBytes << ", downloaded " << m.d2hBytes << " bytes\n";
-```
-
-Reset between passes to preserve residency and plans. `peakTrackedBytes`
-includes live allocator bytes and fixed context storage. Check `slabIdleBytes`
-for unused slices. Only fully idle slabs can be released by `cc->TrimGPUMemoryPool()`.
-
-For manual control, `ct->Offload()` parks an ordinary-basis ciphertext in RAM
-and `ct->Reload()` restores it. Set `params.SetCiphertextAutoload(true)` to
-reload manually offloaded ciphertexts on use.
-
-See the [runnable planner example](examples/memory-planner),
-[offload example](examples/offload), [planner reference and simulator](docs/memory-planner.md)
-and [single-GPU measurements](docs/memory-planner-benchmarks.md).
+`ct->Offload()` moves an ordinary-basis ciphertext's limbs to host RAM while preserving its GPU
+handle. `ct->Reload()` restores it bit exactly. Set `params.SetCiphertextAutoload(true)` to reload
+explicitly offloaded ciphertexts on use. Call `cc->TrimGPUMemoryPool()` after offloading a batch
+to release unused VRAM back to the driver. See the [offload example](examples/offload) and the
+[cache API](api/CryptoContext.hpp).
 
 ## GPU allocation and profiling
 
-FIDESlib uses a slab pool by default. Set `FIDESLIB_SLAB_SIZE_MIB` before
-launching the process to size new slabs for pooled requests of at least
-64 KiB. The setting is shared by all contexts and GPUs and read once at
-the first such slab allocation.
-
-| Value | Allocation policy |
-| --- | --- |
-| Unset, empty or `1024` | Default target of 1 GiB |
-| Positive integer, e.g. `64` | Target in MiB, rounded down to whole chunks, with at least one chunk per slab |
-| `0` | One chunk per slab, still cached for reuse until trimmed |
-
-Requests below 64 KiB keep the existing policy of 1,024 rounded chunks per
-new slab. Invalid or overflowing sizes raise `std::invalid_argument`.
-Smaller slabs let `TrimGPUMemoryPool()` reclaim memory more finely and
-can require more CUDA allocations. Only fully idle slabs can be trimmed.
-This setting changes allocator reservations independently of `SetVRAMBudget`
-and the auxiliary polynomial cache.
-
-```bash
-FIDESLIB_SLAB_SIZE_MIB=64 ./my_program
-FIDESLIB_SLAB_SIZE_MIB=0 python3 train.py
-```
-
-To bypass the slab pool entirely, overriding the size setting, run
+FIDESlib uses a slab pool by default. To bypass it for every context in the process, start the
+application with:
 
 ```bash
 FIDESLIB_DISABLE_SLAB_POOL=1 ./my_program
@@ -191,8 +91,7 @@ slab allocation, slab-pool usage in Nsight Systems:
 FIDESLIB_NVTX_LIFETIMES=1 nsys profile --trace=cuda,nvtx ./my_program
 ```
 
-`FIDESLIB_DISABLE_SLAB_POOL` and `FIDESLIB_NVTX_LIFETIMES` accept `1`, `true`,
-`on` and `yes`, case-insensitively.
+Both switches accept `1`, `true`, `on` and `yes`, case-insensitively.
 
 ## Multi-GPU changes
 

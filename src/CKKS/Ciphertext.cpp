@@ -580,10 +580,6 @@ void Ciphertext::reload() {
         return;
     }
     CKKS::SetCurrentContext(cc_);
-    if (state.materialize) {
-        state.materialize(state.raw);
-        state.materialize = {};
-    }
     state.present = false;
     load(state.raw);
     state.raw = RawCipherText{};
@@ -1014,11 +1010,7 @@ void Ciphertext::rotate(const int index__, const bool moddown) {
     op_count[OPS::ROTATE]++;
     int index = normalyzeIndex(index__);
 
-    if (index == 0) {
-        if (!moddown)
-            extend();
-        return;
-    }
+    assert(index != 0);
     // constexpr bool PRINT = false;
     assert(!c1.isModUp());
     {
@@ -1072,7 +1064,6 @@ void Ciphertext::rotate(const int index__, const bool moddown) {
         }
 
         in1.hoistedRotationFused(index_, c0_out, c1_out, ksk_a, ksk_b, in0, in1);
-        cc.advancePrefetch();
 
         if (moddown) {
             modDown(false);
@@ -1121,7 +1112,6 @@ void Ciphertext::conjugate(const Ciphertext& c) {
     c1.grow(c.c1.getLevel());
 
     in1.hoistedRotationFused(index_, c0_out, c1_out, ksk_a, ksk_b, c.c0, in1);
-    cc.advancePrefetch();
 
     if (1) {
         modDown(false);
@@ -1186,7 +1176,6 @@ void Ciphertext::rotate_hoisted(const std::vector<int>& indexes_, std::vector<Ci
                 } else {
                     int actual_index;
                     RNSPoly& aux0 = results[i]->c1.dotKSKInPlaceFrom(cc.getKeySwitchAux(), cc.GetRotationKey(indexes[i], keyID, slots, actual_index), &c1);
-                    cc.advancePrefetch();
                     // results[i]->c0.dropToLevel(getLevel());
                     // results[i]->c1.dropToLevel(getLevel());
                     if (!ext)
@@ -1300,7 +1289,6 @@ void Ciphertext::rotate_hoisted(const std::vector<int>& indexes_, std::vector<Ci
 
             in.hoistedRotationFused(index, c0_out, c1_out, ksk_a, ksk_b, c0, c1);
         }
-        cc.advancePrefetch();
 
         if (!ext) {
             for (size_t i = 0; i < indexes.size(); ++i) {

@@ -12,8 +12,6 @@
 #include "CKKS/openfhe-interface/RawCiphertext.cuh"
 #include "CudaUtils.cuh"
 #include "Definitions.hpp"
-#include "Memory/OperandScope.hpp"
-#include "Memory/Planner.hpp"
 #include "PolyApprox.cuh"
 #include "PublicKey.hpp"
 #include "Serialize.hpp"
@@ -55,18 +53,6 @@ template <>
 std::map<std::string, std::shared_ptr<std::map<uint32_t, lbcrypto::EvalKey<lbcrypto::DCRTPoly>>>> lbcrypto::CryptoContextImpl<lbcrypto::DCRTPoly>::s_evalAutomorphismKeyMap;
 
 namespace fideslib {
-namespace {
-memory::Session* operandSession(CryptoContextImpl<DCRTPoly>& cc, memory::Plans* plans) {
-    if (!plans || !cc.loaded)
-        return nullptr;
-    auto& gpu = std::any_cast<FIDESlib::CKKS::Context&>(cc.gpu);
-    std::lock_guard lock(gpu->planner->mutex);
-    gpu->planner->checkOwner(plans, &cc);
-    auto* session = gpu->planner->active.get();
-    return session && (session->workspace || !session->bound.empty() || session->automaticEnabled()) ? session : nullptr;
-}
-
-} // namespace
 
 namespace {
 inline void EnsureMutableCpuCiphertext(Ciphertext<DCRTPoly>& ct) {
@@ -150,7 +136,6 @@ static std::unordered_map<PKESchemeFeature, lbcrypto::PKESchemeFeature> PKESchem
 };
 
 CryptoContextImpl<DCRTPoly>::~CryptoContextImpl() {
-    ReleasePlanner();
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     if (this->loaded) {
         auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
@@ -234,7 +219,6 @@ void CryptoContextImpl<DCRTPoly>::SetDevices(const std::vector<int>& devices) {
 // ---- Rotation-key VRAM cache ----
 
 void CryptoContextImpl<DCRTPoly>::SetRotationKeyCache(const size_t bytes) {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     this->rotation_key_cache_bytes = bytes;
     if (this->loaded) {
@@ -248,7 +232,6 @@ size_t CryptoContextImpl<DCRTPoly>::GetRotationKeyCache() const {
 }
 
 void CryptoContextImpl<DCRTPoly>::OffloadRotationKeys(const std::vector<int>& indexes) {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     if (!this->loaded) {
         OPENFHE_THROW("CryptoContext not loaded to any device");
@@ -258,7 +241,6 @@ void CryptoContextImpl<DCRTPoly>::OffloadRotationKeys(const std::vector<int>& in
 }
 
 void CryptoContextImpl<DCRTPoly>::PinRotationKey(const int index, const bool pin) {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     if (!this->loaded) {
         OPENFHE_THROW("CryptoContext not loaded to any device");
@@ -268,7 +250,6 @@ void CryptoContextImpl<DCRTPoly>::PinRotationKey(const int index, const bool pin
 }
 
 bool CryptoContextImpl<DCRTPoly>::IsRotationKeyResident(const int index) const {
-    CheckPlannerAccess();
     if (!this->loaded)
         return false;
     auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
@@ -276,7 +257,6 @@ bool CryptoContextImpl<DCRTPoly>::IsRotationKeyResident(const int index) const {
 }
 
 size_t CryptoContextImpl<DCRTPoly>::GetRotationKeyCacheResidentBytes() const {
-    CheckPlannerAccess();
     if (!this->loaded)
         return 0;
     auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
@@ -286,9 +266,6 @@ size_t CryptoContextImpl<DCRTPoly>::GetRotationKeyCacheResidentBytes() const {
 // ---- Plaintext VRAM cache ----
 
 void CryptoContextImpl<DCRTPoly>::SetPlaintextCache(const size_t bytes) {
-    if (auto* session = operandSession(*this, memory_plans.get()))
-        session->invalidate();
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     this->plaintext_cache_bytes = bytes;
     this->EnforcePlaintextBudget();
@@ -303,9 +280,6 @@ size_t CryptoContextImpl<DCRTPoly>::GetPlaintextCacheResidentBytes() const {
 }
 
 void CryptoContextImpl<DCRTPoly>::OffloadPlaintexts() {
-    if (auto* session = operandSession(*this, memory_plans.get()))
-        session->invalidate();
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     // Collect first: offloading mutates plaintext_cache.
     std::vector<uint32_t> handles;
@@ -321,9 +295,6 @@ void CryptoContextImpl<DCRTPoly>::OffloadPlaintexts() {
 }
 
 void CryptoContextImpl<DCRTPoly>::PinPlaintext(Plaintext& pt, const bool pin) {
-    if (auto* session = operandSession(*this, memory_plans.get()))
-        session->invalidate();
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API");
     PlaintextCacheHold plaintext_hold(*this);
     if (pin) {
@@ -385,23 +356,14 @@ void CryptoContextImpl<DCRTPoly>::EnforcePlaintextBudget(const uint32_t protect)
     while (this->plaintext_resident_bytes > this->plaintext_cache_bytes) {
         uint32_t victim = 0;
         for (auto it = this->plaintext_lru.rbegin(); it != this->plaintext_lru.rend(); ++it) {
-            if (*it != protect && !this->plaintext_pinned.contains(*it) && !CacheHandleInUse(*it)) {
+            if (*it != protect && !this->plaintext_pinned.contains(*it)) {
                 victim = *it;
                 break;
             }
         }
         // Nothing left to evict: the budget is unsatisfiable (everything is pinned or in use),
         // so overshoot it rather than break the caller.
-        if (!victim)
-            return;
-        if (memory_plans) {
-            if (auto* session = operandSession(*this, memory_plans.get())) {
-                auto owner = plaintext_cache.at(victim).owner.lock();
-                if (owner && session->contains(owner.get()))
-                    session->observe(memory::Action::Evict, owner.get());
-            }
-        }
-        if (!this->OffloadPlaintextHandle(victim)) {
+        if (victim == 0 || !this->OffloadPlaintextHandle(victim)) {
             return;
         }
     }
@@ -410,9 +372,6 @@ void CryptoContextImpl<DCRTPoly>::EnforcePlaintextBudget(const uint32_t protect)
 // ---- Ciphertext VRAM cache ----
 
 void CryptoContextImpl<DCRTPoly>::SetCiphertextCache(const size_t bytes) {
-    if (auto* session = operandSession(*this, memory_plans.get()))
-        session->invalidate();
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     this->ciphertext_cache_bytes = bytes;
     this->EnforceCiphertextBudget();
@@ -427,9 +386,6 @@ size_t CryptoContextImpl<DCRTPoly>::GetCiphertextCacheResidentBytes() const {
 }
 
 void CryptoContextImpl<DCRTPoly>::OffloadCiphertexts() {
-    if (auto* session = operandSession(*this, memory_plans.get()))
-        session->invalidate();
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     // Snapshot first: offloading mutates ciphertext_lru.
     const std::vector<uint32_t> handles(this->ciphertext_lru.begin(), this->ciphertext_lru.end());
@@ -441,9 +397,6 @@ void CryptoContextImpl<DCRTPoly>::OffloadCiphertexts() {
 }
 
 void CryptoContextImpl<DCRTPoly>::PinCiphertext(Ciphertext<DCRTPoly>& ct, const bool pin) {
-    if (auto* session = operandSession(*this, memory_plans.get()))
-        session->invalidate();
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API");
     if (pin) {
         this->LoadCiphertext(ct);
@@ -526,18 +479,7 @@ bool CryptoContextImpl<DCRTPoly>::OffloadCiphertextForCache(const uint32_t handl
     if (ct_gpu->c0.isModUp() || ct_gpu->c1.isModUp()) {
         return false;
     }
-    if (memory_plans) {
-        if (auto* session = operandSession(*this, memory_plans.get())) {
-            for (const auto& [id, object] : session->bound) {
-                if (session->resource(id).kind == memory::Kind::Ciphertext &&
-                    std::static_pointer_cast<CiphertextImpl<DCRTPoly>>(object)->gpu == handle)
-                    session->observe(memory::Action::Evict, object.get());
-            }
-        }
-    }
     ct_gpu->offload();
-    if (diagnostics)
-        memory::download(diagnostics->stats.ciphertexts, 2ull * (ct_gpu->getLevel() + 1) * ct_gpu->cc.N * sizeof(uint64_t));
     this->MarkCiphertextOffloaded(handle);
     return true;
 }
@@ -554,7 +496,7 @@ void CryptoContextImpl<DCRTPoly>::EnforceCiphertextBudget(const uint32_t protect
         if (this->ciphertext_resident_bytes <= this->ciphertext_cache_bytes) {
             break;
         }
-        if (handle == protect || this->ciphertext_pinned.contains(handle) || CacheHandleInUse(handle)) {
+        if (handle == protect || this->ciphertext_pinned.contains(handle)) {
             continue;
         }
         this->OffloadCiphertextForCache(handle);
@@ -564,7 +506,6 @@ void CryptoContextImpl<DCRTPoly>::EnforceCiphertextBudget(const uint32_t protect
 // ---- Bootstrap-precomputation VRAM cache ----
 
 void CryptoContextImpl<DCRTPoly>::SetBootstrapCache(const size_t bytes) {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     this->bootstrap_cache_bytes = bytes;
     if (this->loaded) {
@@ -578,7 +519,6 @@ size_t CryptoContextImpl<DCRTPoly>::GetBootstrapCache() const {
 }
 
 size_t CryptoContextImpl<DCRTPoly>::GetBootstrapCacheResidentBytes() const {
-    CheckPlannerAccess();
     if (!this->loaded)
         return 0;
     auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
@@ -586,7 +526,6 @@ size_t CryptoContextImpl<DCRTPoly>::GetBootstrapCacheResidentBytes() const {
 }
 
 size_t CryptoContextImpl<DCRTPoly>::GetBootstrapCacheLoadedBytes() const {
-    CheckPlannerAccess();
     if (!this->loaded)
         return 0;
     auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
@@ -594,7 +533,6 @@ size_t CryptoContextImpl<DCRTPoly>::GetBootstrapCacheLoadedBytes() const {
 }
 
 void CryptoContextImpl<DCRTPoly>::OffloadBootstrapPrecomputation() {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     if (!this->loaded) {
         OPENFHE_THROW("CryptoContext not loaded to any device");
@@ -609,8 +547,6 @@ void CryptoContextImpl<DCRTPoly>::LoadContext(const PublicKey<DCRTPoly>& publicK
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     if (this->loaded || this->devices.empty())
         return;
-    if (vram_budget != SIZE_MAX && devices.size() != 1)
-        throw std::logic_error("A shared VRAM budget requires a single GPU");
 
     auto& context = std::any_cast<lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
     FIDESlib::CKKS::Parameters params{ .logN = 16, .L = 6, .dnum = 2, .primes = std::vector(p64), .Sprimes = std::vector(sp64), .batch = 100 };
@@ -637,14 +573,9 @@ void CryptoContextImpl<DCRTPoly>::LoadContext(const PublicKey<DCRTPoly>& publicK
     this->gpu = std::make_any<FIDESlib::CKKS::Context>(FIDESlib::CKKS::GenCryptoContextGPU(params, this->devices));
     FIDESlib::CKKS::Context& c = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
 
-    // A cached physical context may already be running another owner's segment.
-    std::lock_guard plannerLock(c->planner->mutex);
-    c->planner->idle();
-
     // Must happen before the keys below are built: a finite budget makes every rotation key
     // (including the bootstrapping ones) start as a host-RAM snapshot that loads lazily and can
     // be evicted again. Keys built without it are permanently resident.
-    c->snapshotForBudget = vram_budget != SIZE_MAX;
     c->SetRotationKeyCache(this->rotation_key_cache_bytes);
     // Same for the bootstrap precomputation: under a finite budget its matrices are built with a
     // host snapshot and offloaded right away (AddBootstrapPrecomputation below).
@@ -686,26 +617,12 @@ void CryptoContextImpl<DCRTPoly>::LoadContext(const PublicKey<DCRTPoly>& publicK
     }
 
     this->loaded = true;
-    if (c->GPUid.size() == 1)
-        ResetMemoryStats();
 }
 
 void CryptoContextImpl<DCRTPoly>::LoadPlaintext(Plaintext& pt) {
-    CheckPlannerAccess();
-    memory::OperandScope operands(*this);
-    operands.discover(*this, pt);
-    if (operands.admission)
-        operands.admission->operand(memory::Kind::Plaintext, pt.get(), pt->loaded, pt->gpu);
-    if (operands.session)
-        operands.session->requireOperand(pt.get(), pt->loaded);
-    memory::ManagedAllocation managed(operands.session && operands.session->contains(pt.get()) ?
-        operands.session->workspace.get() : nullptr);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
-    if (pt->loaded || this->devices.empty()) {
-        if (pt->loaded && diagnostics)
-            diagnostics->touch(plaintext_cache.at(pt->gpu));
+    if (pt->loaded || this->devices.empty())
         return;
-    }
 
     if (!this->loaded) {
         OPENFHE_THROW("CryptoContext not loaded to any device");
@@ -737,32 +654,15 @@ void CryptoContextImpl<DCRTPoly>::LoadPlaintext(Plaintext& pt) {
     // upload (protecting the new plaintext, which the caller is about to use) rather than
     // before it: it can overshoot by this one plaintext until the next load.
     this->TrackPlaintext(handle, pt, bytes);
-    if (diagnostics) {
-        diagnostics->touch(plaintext_cache.at(handle));
-        const size_t payload = pt->coefficients ? pt->coefficients->coefficients.size() * sizeof(int64_t) : bytes;
-        memory::upload(diagnostics->stats.plaintexts, payload);
-    }
     this->EnforcePlaintextBudget(handle);
 }
 
 void CryptoContextImpl<DCRTPoly>::LoadCiphertext(Ciphertext<DCRTPoly>& ct) {
-    CheckPlannerAccess();
-    memory::OperandScope operands(*this);
-    if (operands.admission || operands.session) {
-        const bool hit = ct->loaded && !ct->IsOffloaded();
-        operands.discover(*this, ct, hit);
-        if (operands.admission)
-            operands.admission->operand(memory::Kind::Ciphertext, ct.get(), hit, ct->gpu);
-        if (operands.session)
-            operands.session->requireOperand(ct.get(), hit);
-    }
-    memory::ManagedAllocation managed(operands.session && operands.session->contains(ct.get()) ?
-        operands.session->workspace.get() : nullptr);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     if (this->devices.empty())
         return;
 
-    // Enforce the per-ciphertext-cache limit here, before taking device pointers.
+    // This is the ciphertext cache's only automatic eviction point, and the reason it is safe:
     // every operation calls LoadCiphertext for its operands before it takes a single device
     // pointer, so whatever gets evicted here is something the operation has not fetched yet
     // (and would transparently reload). Already-loaded operands come through here too -- the
@@ -771,8 +671,6 @@ void CryptoContextImpl<DCRTPoly>::LoadCiphertext(Ciphertext<DCRTPoly>& ct) {
     if (ct->loaded) {
         if (ct->gpu != 0) {
             this->ReloadCiphertext(ct->gpu); // no-op unless it was parked in host RAM
-            if (diagnostics)
-                diagnostics->touch(ciphertext_cache.at(ct->gpu));
             this->EnforceCiphertextBudget(ct->gpu);
         }
         return;
@@ -792,17 +690,10 @@ void CryptoContextImpl<DCRTPoly>::LoadCiphertext(Ciphertext<DCRTPoly>& ct) {
     ct->loaded = true;
     ct->original_level = this->multiplicative_depth - ct->GetLevel();
 
-    if (diagnostics) {
-        diagnostics->touch(ciphertext_cache.at(handle));
-        memory::upload(diagnostics->stats.ciphertexts, 2ull * raw_ct.numRes * raw_ct.N * sizeof(uint64_t));
-    }
     this->EnforceCiphertextBudget(handle);
 }
 
 void CryptoContextImpl<DCRTPoly>::OffloadCiphertext(uint32_t handle) {
-    if (auto* session = operandSession(*this, memory_plans.get()))
-        session->invalidate();
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     if (handle == 0) {
         return;
@@ -813,16 +704,11 @@ void CryptoContextImpl<DCRTPoly>::OffloadCiphertext(uint32_t handle) {
     }
     // Bypass GetDeviceCiphertext()'s auto-reload: it exists precisely to undo this state.
     auto ct_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(it->second);
-    if (!ct_gpu->isOffloaded()) {
-        ct_gpu->offload();
-        if (diagnostics)
-            memory::download(diagnostics->stats.ciphertexts, 2ull * (ct_gpu->getLevel() + 1) * ct_gpu->cc.N * sizeof(uint64_t));
-    }
+    ct_gpu->offload();
     this->MarkCiphertextOffloaded(handle);
 }
 
 void CryptoContextImpl<DCRTPoly>::ReloadCiphertext(uint32_t handle) {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     if (handle == 0) {
         return;
@@ -835,19 +721,11 @@ void CryptoContextImpl<DCRTPoly>::ReloadCiphertext(uint32_t handle) {
     if (!ct_gpu->isOffloaded()) {
         return;
     }
-    memory::OperationMeasurement measurement;
-    measurement.begin(diagnostics.get(), "ReloadCiphertext");
-    AdmitCiphertextAllocation(handle);
     ct_gpu->reload();
-    if (diagnostics)
-        memory::upload(diagnostics->stats.ciphertexts, 2ull * (ct_gpu->getLevel() + 1) * ct_gpu->cc.N * sizeof(uint64_t));
     this->TouchCiphertext(handle, ct_gpu->limbBytes());
-    if (diagnostics)
-        diagnostics->touch(ciphertext_cache.at(handle));
 }
 
 void CryptoContextImpl<DCRTPoly>::TrimGPUMemoryPool() {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API");
     if (!this->loaded) {
         return;
@@ -870,9 +748,6 @@ bool CryptoContextImpl<DCRTPoly>::IsCiphertextOffloaded(uint32_t handle) const {
 }
 
 void CryptoContextImpl<DCRTPoly>::UnloadCiphertext(Ciphertext<DCRTPoly>& ct) {
-    CheckPlannerAccess();
-    if (auto* session = operandSession(*this, memory_plans.get()); session && session->contains(ct.get()))
-        session->invalidate();
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     if (!ct->loaded)
         return;
@@ -1237,7 +1112,6 @@ void CryptoContextImpl<DCRTPoly>::EvalFEFuncBootstrapSetup(const std::vector<uin
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalFEFuncBootstrap(const Ciphertext<DCRTPoly>& ciphertext, const std::vector<std::complex<double>>& coefficients) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Same checks, and so the same outcome, on both backends.
@@ -1262,12 +1136,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalFEFuncBootstrap(const Ciph
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     FIDESlib::CKKS::FEFuncBootstrap(*res_gpu, res_gpu->slots, normalized);
 
-    operands.output(result);
     return result;
 }
 
 SeriesPowers CryptoContextImpl<DCRTPoly>::EvalFEFuncBootstrapPrecompute(const Ciphertext<DCRTPoly>& ciphertext, const std::vector<std::complex<double>>& coefficients) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     const auto normalized = FIDESlib::CKKS::NormalizeFEFuncCoefficients(coefficients, "EvalFEFuncBootstrapPrecompute");
@@ -1330,9 +1202,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalFEFuncBootstrapWithPrecomp
                       "recompute them with EvalFEFuncBootstrapPrecompute on the loaded context.");
     }
 
-    memory::OperandScope operands(*this);
-    if (operands.admission)
-        operands.admission->makeRoom(memory::Kind::Ciphertext, 0);
     // WithPrecomp has no registry ciphertext operand to load, so enforce the cache budget here,
     // before taking any device pointers. The new result may overshoot by one operation as usual.
     this->EnforceCiphertextBudget();
@@ -1349,7 +1218,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalFEFuncBootstrapWithPrecomp
     result->gpu = this->RegisterDeviceCiphertext(std::move(deviceSeries));
     result->loaded = true;
 
-    operands.output(result);
     return result;
 }
 
@@ -1574,7 +1442,6 @@ Plaintext CryptoContextImpl<DCRTPoly>::MakeCKKSPackedPlaintext(const std::vector
     uint32_t level,
     const std::shared_ptr<void> params,
     uint32_t slots) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     auto& context = std::any_cast<lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
@@ -1613,7 +1480,6 @@ Plaintext CryptoContextImpl<DCRTPoly>::MakeCKKSPackedPlaintext(const std::vector
 
 Plaintext
 CryptoContextImpl<DCRTPoly>::MakeCKKSPackedPlaintext(const std::vector<double>& value, size_t noiseScaleDeg, uint32_t level, const std::shared_ptr<void> params, uint32_t slots) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (!this->gpu_plaintext_encoding || this->devices.empty()) {
@@ -1642,7 +1508,6 @@ CryptoContextImpl<DCRTPoly>::MakeCKKSPackedPlaintext(const std::vector<double>& 
 // ---- Encryption ----
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::Encrypt(Plaintext& pt, const PublicKey<DCRTPoly>& pk) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     auto& context = std::any_cast<lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
@@ -1669,7 +1534,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::Encrypt(const PublicKey<DCRTPo
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::Encrypt(Plaintext& pt, const PrivateKey<DCRTPoly>& sk) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     auto& context = std::any_cast<lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
@@ -1771,7 +1635,6 @@ DecryptResult CryptoContextImpl<DCRTPoly>::Decrypt(const PrivateKey<DCRTPoly>& s
 // ---- Operations ----
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalNegate(const Ciphertext<DCRTPoly>& ct) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -1793,12 +1656,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalNegate(const Ciphertext<DC
     // Exact negation (multiply each limb by q_i - 1), matching OpenFHE's EvalNegate:
     // no noise-degree or scaling-factor change, unlike multScalar(-1.0).
     res_gpu->negate();
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalNegateInPlace(Ciphertext<DCRTPoly>& ct) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -1821,7 +1682,6 @@ void CryptoContextImpl<DCRTPoly>::EvalNegateInPlace(Ciphertext<DCRTPoly>& ct) {
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(const Ciphertext<DCRTPoly>& ct1, const Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -1845,12 +1705,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(const Ciphertext<DCRTP
     auto ct2_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct2->gpu));
     res_gpu->add(*ct2_gpu);
 
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(const Ciphertext<DCRTPoly>& ct, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -1875,7 +1733,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(const Ciphertext<DCRTP
     auto pt_gpu = std::static_pointer_cast<FIDESlib::CKKS::Plaintext>(this->GetDevicePlaintext(pt->gpu));
     res_gpu->addPt(*pt_gpu);
 
-    operands.output(result);
     return result;
 }
 
@@ -1885,7 +1742,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(Plaintext& pt, const C
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(const Ciphertext<DCRTPoly>& ct, double scalar) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -1905,7 +1761,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(const Ciphertext<DCRTP
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     res_gpu->addScalar(scalar);
 
-    operands.output(result);
     return result;
 }
 
@@ -1915,7 +1770,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAdd(double scalar, const C
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalAddInPlace(Ciphertext<DCRTPoly>& ct1, const Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -1939,7 +1793,6 @@ void CryptoContextImpl<DCRTPoly>::EvalAddInPlace(Ciphertext<DCRTPoly>& ct1, cons
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalAddInPlace(Ciphertext<DCRTPoly>& ct1, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -1970,7 +1823,6 @@ void CryptoContextImpl<DCRTPoly>::EvalAddInPlace(Plaintext& pt, Ciphertext<DCRTP
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalAddInPlace(Ciphertext<DCRTPoly>& ct1, double scalar) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -1996,7 +1848,6 @@ void CryptoContextImpl<DCRTPoly>::EvalAddInPlace(double scalar, Ciphertext<DCRTP
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMutable(Ciphertext<DCRTPoly>& ct1, Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Mutable contract: operands may be adjusted in place (rescaled / level-dropped),
@@ -2021,12 +1872,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMutable(Ciphertext<DCRT
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     auto ct2_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct2->gpu));
     res_gpu->addMutable(*ct2_gpu);
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMutable(Ciphertext<DCRTPoly>& ct, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this);
 
@@ -2048,7 +1897,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMutable(Ciphertext<DCRT
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     auto pt_gpu = std::static_pointer_cast<FIDESlib::CKKS::Plaintext>(this->GetDevicePlaintext(pt->gpu));
     res_gpu->addPtMutable(*pt_gpu);
-    operands.output(result);
     return result;
 }
 
@@ -2058,7 +1906,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMutable(Plaintext& pt, 
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalAddMutableInPlace(Ciphertext<DCRTPoly>& ct1, Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (this->devices.empty()) {
@@ -2079,7 +1926,6 @@ void CryptoContextImpl<DCRTPoly>::EvalAddMutableInPlace(Ciphertext<DCRTPoly>& ct
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMany(const std::vector<Ciphertext<DCRTPoly>>& ciphertexts) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (ciphertexts.empty()) {
@@ -2124,9 +1970,7 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMany(const std::vector<
 
     if (second == ciphertexts.size()) {
         // Single non-null entry: independent copy, like the CPU implementation's clone.
-        auto result = std::make_shared<CiphertextImpl<DCRTPoly>>(*ciphertexts[first]);
-        operands.output(result);
-        return result;
+        return std::make_shared<CiphertextImpl<DCRTPoly>>(*ciphertexts[first]);
     }
 
     // Left fold, same association as the CPU EvalAddMany: one fresh result, then
@@ -2138,12 +1982,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalAddMany(const std::vector<
         }
     }
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalAddManyInPlace(std::vector<Ciphertext<DCRTPoly>>& ciphertexts) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (ciphertexts.empty()) {
@@ -2199,7 +2041,6 @@ void CryptoContextImpl<DCRTPoly>::EvalAddManyInPlace(std::vector<Ciphertext<DCRT
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(const Ciphertext<DCRTPoly>& ct1, const Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2223,12 +2064,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(const Ciphertext<DCRTP
     auto ct2_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct2->gpu));
     res_gpu->sub(*ct2_gpu);
 
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(const Ciphertext<DCRTPoly>& ct, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -2254,12 +2093,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(const Ciphertext<DCRTP
     auto pt_gpu = std::static_pointer_cast<FIDESlib::CKKS::Plaintext>(this->GetDevicePlaintext(pt->gpu));
     res_gpu->subPt(*pt_gpu);
 
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(Plaintext& pt, const Ciphertext<DCRTPoly>& ct) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -2289,12 +2126,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(Plaintext& pt, const C
     res_gpu->negate();
     res_gpu->addPt(*pt_gpu);
 
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(const Ciphertext<DCRTPoly>& ct, double scalar) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2315,12 +2150,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(const Ciphertext<DCRTP
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     res_gpu->addScalar(-scalar);
 
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(double scalar, const Ciphertext<DCRTPoly>& ct) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2345,12 +2178,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSub(double scalar, const C
     res_gpu->negate();
     res_gpu->addScalar(scalar);
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalSubInPlace(Ciphertext<DCRTPoly>& ct1, const Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2374,7 +2205,6 @@ void CryptoContextImpl<DCRTPoly>::EvalSubInPlace(Ciphertext<DCRTPoly>& ct1, cons
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalSubInPlace(Ciphertext<DCRTPoly>& ct1, double scalar) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2395,7 +2225,6 @@ void CryptoContextImpl<DCRTPoly>::EvalSubInPlace(Ciphertext<DCRTPoly>& ct1, doub
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalSubInPlace(double scalar, Ciphertext<DCRTPoly>& ct1) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2420,7 +2249,6 @@ void CryptoContextImpl<DCRTPoly>::EvalSubInPlace(double scalar, Ciphertext<DCRTP
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSubMutable(Ciphertext<DCRTPoly>& ct1, Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (this->devices.empty()) {
@@ -2441,12 +2269,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSubMutable(Ciphertext<DCRT
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     auto ct2_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct2->gpu));
     res_gpu->subMutable(*ct2_gpu);
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSubMutable(Ciphertext<DCRTPoly>& ct, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this);
 
@@ -2468,7 +2294,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSubMutable(Ciphertext<DCRT
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     auto pt_gpu = std::static_pointer_cast<FIDESlib::CKKS::Plaintext>(this->GetDevicePlaintext(pt->gpu));
     res_gpu->subPtMutable(*pt_gpu);
-    operands.output(result);
     return result;
 }
 
@@ -2481,7 +2306,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSubMutable(Plaintext& pt, 
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalSubMutableInPlace(Ciphertext<DCRTPoly>& ct1, Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (this->devices.empty()) {
@@ -2502,7 +2326,6 @@ void CryptoContextImpl<DCRTPoly>::EvalSubMutableInPlace(Ciphertext<DCRTPoly>& ct
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(const Ciphertext<DCRTPoly>& ct1, const Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2526,12 +2349,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(const Ciphertext<DCRT
     auto ct2_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct2->gpu));
     res_gpu->mult(*ct2_gpu);
 
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(const Ciphertext<DCRTPoly>& ct1, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -2557,7 +2378,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(const Ciphertext<DCRT
     auto pt_gpu = std::static_pointer_cast<FIDESlib::CKKS::Plaintext>(this->GetDevicePlaintext(pt->gpu));
     res_gpu->multPt(*pt_gpu);
 
-    operands.output(result);
     return result;
 }
 
@@ -2567,7 +2387,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(Plaintext& pt, const 
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(const Ciphertext<DCRTPoly>& ct1, double scalar) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2588,7 +2407,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(const Ciphertext<DCRT
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     res_gpu->multScalar(scalar);
 
-    operands.output(result);
     return result;
 }
 
@@ -2598,7 +2416,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMult(double scalar, const 
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalMultInPlace(Ciphertext<DCRTPoly>& ct1, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -2624,7 +2441,6 @@ void CryptoContextImpl<DCRTPoly>::EvalMultInPlace(Ciphertext<DCRTPoly>& ct1, Pla
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalMultInPlace(Ciphertext<DCRTPoly>& ct1, double scalar) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2650,7 +2466,6 @@ void CryptoContextImpl<DCRTPoly>::EvalMultInPlace(double scalar, Ciphertext<DCRT
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMultMutable(Ciphertext<DCRTPoly>& ct1, Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (this->devices.empty()) {
@@ -2671,12 +2486,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMultMutable(Ciphertext<DCR
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     auto ct2_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct2->gpu));
     res_gpu->multMutable(*ct2_gpu);
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMultMutable(Ciphertext<DCRTPoly>& ct, Plaintext& pt) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this);
 
@@ -2698,7 +2511,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMultMutable(Ciphertext<DCR
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     auto pt_gpu = std::static_pointer_cast<FIDESlib::CKKS::Plaintext>(this->GetDevicePlaintext(pt->gpu));
     res_gpu->multPtMutable(*pt_gpu);
-    operands.output(result);
     return result;
 }
 
@@ -2708,7 +2520,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalMultMutable(Plaintext& pt,
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalMultMutableInPlace(Ciphertext<DCRTPoly>& ct1, Ciphertext<DCRTPoly>& ct2) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2731,7 +2542,6 @@ void CryptoContextImpl<DCRTPoly>::EvalMultMutableInPlace(Ciphertext<DCRTPoly>& c
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSquare(const Ciphertext<DCRTPoly>& ct) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2751,12 +2561,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSquare(const Ciphertext<DC
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     res_gpu->square();
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalSquareInPlace(Ciphertext<DCRTPoly>& ct) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2782,7 +2590,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSquareMutable(Ciphertext<D
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalRotate(const Ciphertext<DCRTPoly>& ciphertext, int32_t index) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     {
@@ -2805,12 +2612,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalRotate(const Ciphertext<DC
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     res_gpu->rotate(index);
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalRotateInPlace(Ciphertext<DCRTPoly>& ciphertext, int32_t index) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2849,7 +2654,6 @@ std::shared_ptr<void> CryptoContextImpl<DCRTPoly>::EvalFastRotationPrecompute(co
 
 Ciphertext<DCRTPoly>
 CryptoContextImpl<DCRTPoly>::EvalFastRotation(const Ciphertext<DCRTPoly>& ct, const int32_t index, const uint32_t m, const std::shared_ptr<void>& precomp) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2873,12 +2677,10 @@ CryptoContextImpl<DCRTPoly>::EvalFastRotation(const Ciphertext<DCRTPoly>& ct, co
     res_gpu->copy(*ct_gpu);
     res_gpu->rotate((int)index, true);
 
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalFastRotationExt(const Ciphertext<DCRTPoly>& ct, const int32_t index, const std::shared_ptr<void>& digits, bool addFirst) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -2903,13 +2705,11 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalFastRotationExt(const Ciph
     res_gpu->copy(*ct_gpu);
     res_gpu->rotate((int)index, false);
 
-    operands.output(result);
     return result;
 }
 
 std::vector<Ciphertext<DCRTPoly>>
 CryptoContextImpl<DCRTPoly>::EvalFastRotation(const Ciphertext<DCRTPoly>& ct, const std::vector<int32_t>& indices, const uint32_t m, const std::shared_ptr<void>& precomp) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     std::vector<Ciphertext<DCRTPoly>> results;
@@ -2948,14 +2748,11 @@ CryptoContextImpl<DCRTPoly>::EvalFastRotation(const Ciphertext<DCRTPoly>& ct, co
     }
 
     ct_gpu->rotate_hoisted(indices_real, results_gpu, false);
-    for (auto& ctResult : results)
-        operands.output(ctResult);
     return results;
 }
 
 std::vector<Ciphertext<DCRTPoly>>
 CryptoContextImpl<DCRTPoly>::EvalFastRotationExt(const Ciphertext<DCRTPoly>& ct, const std::vector<int32_t>& indices, const std::shared_ptr<void>& digits, bool addFirst) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     std::vector<Ciphertext<DCRTPoly>> results;
@@ -2993,13 +2790,10 @@ CryptoContextImpl<DCRTPoly>::EvalFastRotationExt(const Ciphertext<DCRTPoly>& ct,
     }
 
     ct_gpu->rotate_hoisted(indices_real, results_gpu, true);
-    for (auto& ctResult : results)
-        operands.output(ctResult);
     return results;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalChebyshevSeries(const Ciphertext<DCRTPoly>& ct, std::vector<double>& coeffs, double a, double b) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -3020,12 +2814,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalChebyshevSeries(const Ciph
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     FIDESlib::CKKS::evalChebyshevSeries(*res_gpu, coeffs, a, b);
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalChebyshevSeriesInPlace(Ciphertext<DCRTPoly>& ct, std::vector<double>& coeffs, double a, double b) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -3052,7 +2844,6 @@ std::vector<double> CryptoContextImpl<DCRTPoly>::GetChebyshevCoefficients(std::f
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::Rescale(const Ciphertext<DCRTPoly>& ciphertext) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -3073,12 +2864,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::Rescale(const Ciphertext<DCRTP
     auto res_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(result->gpu));
     res_gpu->rescale();
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::RescaleInPlace(Ciphertext<DCRTPoly>& ciphertext) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     // Fall back to CPU.
@@ -3105,7 +2894,6 @@ void CryptoContextImpl<DCRTPoly>::SetLevel(Ciphertext<DCRTPoly>& ct, size_t leve
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalBootstrap(const Ciphertext<DCRTPoly>& ciphertext, uint32_t numIterations, uint32_t precision, bool prescaled) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     auto& context = std::any_cast<const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
@@ -3129,12 +2917,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalBootstrap(const Ciphertext
     SelectBootstrapMode(res_gpu->slots, { fideslib::BootstrapMode::STANDARD, fideslib::BootstrapMode::STC_FIRST }, "EvalBootstrap");
     FIDESlib::CKKS::Bootstrap(*res_gpu, res_gpu->slots, prescaled, numIterations, precision);
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::EvalBootstrapInPlace(Ciphertext<DCRTPoly>& ciphertext, uint32_t numIterations, uint32_t precision, bool prescaled) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     auto& context = std::any_cast<const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
 
@@ -3160,7 +2946,6 @@ void CryptoContextImpl<DCRTPoly>::EvalBootstrapInPlace(Ciphertext<DCRTPoly>& cip
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalBootstrapStCFirst(const Ciphertext<DCRTPoly>& ciphertext, uint32_t numIterations, uint32_t precision) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     auto& context = std::any_cast<const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
@@ -3184,14 +2969,12 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalBootstrapStCFirst(const Ci
     SelectBootstrapMode(res_gpu->slots, { fideslib::BootstrapMode::STC_FIRST }, "EvalBootstrapStCFirst");
     FIDESlib::CKKS::BootstrapStCFirst(*res_gpu, res_gpu->slots, /*prescaled=*/false, numIterations, precision);
 
-    operands.output(result);
     return result;
 }
 
 constexpr int ACCUMULATE_SUM_RADIX = PARTIAL_SUM_RADIX;
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::AccumulateSum(const Ciphertext<DCRTPoly>& ct, int slots, int stride) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (this->devices.empty()) {
@@ -3216,12 +2999,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::AccumulateSum(const Ciphertext
     FIDESlib::CKKS::Accumulate(*res_gpu, ACCUMULATE_SUM_RADIX, stride, slots);
     res_gpu->slots = inputSlots;
 
-    operands.output(result);
     return result;
 }
 
 void CryptoContextImpl<DCRTPoly>::AccumulateSumInPlace(Ciphertext<DCRTPoly>& ct, int slots, int stride) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (this->devices.empty()) {
@@ -3242,7 +3023,6 @@ void CryptoContextImpl<DCRTPoly>::AccumulateSumInPlace(Ciphertext<DCRTPoly>& ct,
 }
 
 void CryptoContextImpl<DCRTPoly>::AccumulateSumInPlace(Ciphertext<DCRTPoly>& ct, int slots, int stride, int start) {
-    memory::OperandScope operands(*this);
 
     if (this->devices.empty()) {
         EnsureMutableCpuCiphertext(ct);
@@ -3280,7 +3060,6 @@ void CryptoContextImpl<DCRTPoly>::AccumulateSumInPlace(Ciphertext<DCRTPoly>& ct,
 // slots/2 becomes its negative equivalent, a multiple of slots a plain copy).
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSum(const Ciphertext<DCRTPoly>& ct, uint32_t batchSize) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     if (this->devices.empty()) {
@@ -3299,12 +3078,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSum(const Ciphertext<DCRTP
     const int inputSlots = res_gpu->slots;
     FIDESlib::CKKS::Accumulate(*res_gpu, ACCUMULATE_SUM_RADIX, 1, static_cast<int>(batchSize), 1, false);
     res_gpu->slots = inputSlots;
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSumRows(const Ciphertext<DCRTPoly>& ct, uint32_t rowSize, uint32_t subringDim) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     auto& context = std::any_cast<const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>&>(this->cpu);
@@ -3326,12 +3103,10 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSumRows(const Ciphertext<D
     const int inputSlots = res_gpu->slots;
     FIDESlib::CKKS::Accumulate(*res_gpu, ACCUMULATE_SUM_RADIX, static_cast<int>(rowSize), static_cast<int>(colSize), 1, false);
     res_gpu->slots = inputSlots;
-    operands.output(result);
     return result;
 }
 
 Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSumCols(const Ciphertext<DCRTPoly>& ct, uint32_t numCols) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
 
     const uint32_t slots = ct->GetSlots();
@@ -3370,7 +3145,6 @@ Ciphertext<DCRTPoly> CryptoContextImpl<DCRTPoly>::EvalSumCols(const Ciphertext<D
         FIDESlib::CKKS::Accumulate(*res_gpu, ACCUMULATE_SUM_RADIX, -1, static_cast<int>(numCols), 1, false);
         res_gpu->slots = inputSlots;
     }
-    operands.output(result);
     return result;
 }
 
@@ -3381,7 +3155,6 @@ void CryptoContextImpl<DCRTPoly>::ConvolutionTransformInPlace(Ciphertext<DCRTPol
     const std::vector<int>& indexes,
     int stride,
     int rowSize) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -3416,7 +3189,6 @@ void CryptoContextImpl<DCRTPoly>::SpecialConvolutionTransformInPlace(Ciphertext<
     int stride,
     int maskRotationStride,
     int rowSize) {
-    memory::OperandScope operands(*this);
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     PlaintextCacheHold plaintext_hold(*this); // no plaintext this op fetches may be evicted mid-op
 
@@ -3455,10 +3227,7 @@ uint32_t CryptoContextImpl<DCRTPoly>::CopyDeviceCiphertext(const CiphertextImpl<
     }
 
     auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
-    memory::OperationMeasurement measurement;
-    measurement.begin(diagnostics.get(), "Clone");
     auto ct_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct.gpu));
-    AdmitCiphertextAllocation(ct.gpu);
     // RNSPoly::copy() orders the copy after the source partitions' main streams only, but an
     // operation can leave writes pending on the limb streams (e.g. multPt's NTT step) without
     // folding them back into the main stream. Order the main streams after them on the GPU, so
@@ -3469,10 +3238,6 @@ uint32_t CryptoContextImpl<DCRTPoly>::CopyDeviceCiphertext(const CiphertextImpl<
     auto new_ct = std::make_shared<FIDESlib::CKKS::Ciphertext>(context_gpu);
     new_ct->copy(*ct_gpu);
     uint32_t handle = this->RegisterDeviceCiphertext(std::move(new_ct));
-    if (diagnostics) {
-        diagnostics->touch(ciphertext_cache.at(ct.gpu));
-        diagnostics->touch(ciphertext_cache.at(handle));
-    }
     return handle;
 }
 
@@ -3485,7 +3250,6 @@ uint32_t CryptoContextImpl<DCRTPoly>::RegisterDevicePlaintext(std::shared_ptr<vo
     }
     // device_plaintexts_mutex->lock();
     uint32_t handle = next_gpu_handle++;
-    ProtectCacheHandle(handle);
     device_plaintexts.emplace(handle, std::move(p));
     // device_plaintexts_mutex->unlock();
     return handle;
@@ -3500,7 +3264,6 @@ uint32_t CryptoContextImpl<DCRTPoly>::RegisterDeviceCiphertext(std::shared_ptr<v
     uint32_t handle = next_gpu_handle++;
     // Measure before the move; every ciphertext registered here is a FIDESlib::CKKS::Ciphertext.
     const size_t bytes = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(c)->limbBytes();
-    ProtectCacheHandle(handle);
     device_ciphertexts.emplace(handle, std::move(c));
     // device_ciphertexts_mutex->unlock();
     // Tracked, but deliberately NOT an eviction point: an operation registers its result (or
@@ -3512,10 +3275,8 @@ uint32_t CryptoContextImpl<DCRTPoly>::RegisterDeviceCiphertext(std::shared_ptr<v
 }
 
 std::shared_ptr<void>& CryptoContextImpl<DCRTPoly>::GetDevicePlaintext(uint32_t handle) {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     // device_plaintexts_mutex->lock_shared();
-    ProtectCacheHandle(handle);
     auto& it = device_plaintexts.at(handle);
     // device_plaintexts_mutex->unlock_shared();
 
@@ -3526,10 +3287,8 @@ std::shared_ptr<void>& CryptoContextImpl<DCRTPoly>::GetDevicePlaintext(uint32_t 
 }
 
 std::shared_ptr<void>& CryptoContextImpl<DCRTPoly>::GetDeviceCiphertext(uint32_t handle) {
-    CheckPlannerAccess();
     FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
     // device_ciphertexts_mutex->lock_shared();
-    ProtectCacheHandle(handle);
     auto& it = device_ciphertexts.at(handle);
     // device_ciphertexts_mutex->unlock_shared();
 
@@ -3538,14 +3297,12 @@ std::shared_ptr<void>& CryptoContextImpl<DCRTPoly>::GetDeviceCiphertext(uint32_t
     // of the ~40 call sites below -- transparently covers all of them.
     auto ct_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(it);
     if (ct_gpu->isOffloaded()) {
-        ReloadCiphertext(handle);
+        ct_gpu->reload();
     }
     // Recency and size bookkeeping for the cache (the size is re-read here rather than
     // remembered from the load: key-switching grows and frees the special limbs). Not an
     // eviction point either, for the same reason as RegisterDeviceCiphertext().
     this->TouchCiphertext(handle, ct_gpu->limbBytes());
-    if (diagnostics && memory::Diagnostics::current == diagnostics.get())
-        diagnostics->touch(ciphertext_cache.at(handle));
     return it;
 }
 

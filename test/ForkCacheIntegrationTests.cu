@@ -49,76 +49,17 @@ TEST_P(ForkBootstrapCache, MatchesCpuAfterRepeatedEviction) {
     auto input = cc->Encrypt(keys.publicKey, pt);
     auto expected = cc->EvalBootstrap(input, mode.iterations, 10);
 
-    const bool globalOnly = !mode.stcFirst && mode.iterations == 1 && mode.budget == 3 && mode.datatype == REAL;
-    if (globalOnly) {
-        cc->SetVRAMBudget(0);
-    } else {
-        cc->SetBootstrapCache(0);
-        cc->SetRotationKeyCache(0);
-        cc->SetCiphertextCache(0);
-    }
+    cc->SetBootstrapCache(0);
+    cc->SetRotationKeyCache(0);
+    cc->SetCiphertextCache(0);
     cc->SetDevices({ 0 });
     cc->LoadContext(keys.publicKey);
     EXPECT_EQ(cc->GetBootstrapCacheResidentBytes(), 0u);
-    EXPECT_GT(cc->GetMemoryStats().bootstrap.hostSnapshotBytes, 0u);
     EXPECT_EQ(cc->GetRotationKeyCacheResidentBytes(), 0u);
-    if (globalOnly) {
-        auto actual = cc->EvalBootstrap(input, mode.iterations, 10);
-        ASSERT_EQ_CIPHERTEXT(expected, actual);
-        EXPECT_GT(cc->GetBootstrapCacheLoadedBytes(), 0u);
-        EXPECT_LT(cc->GetBootstrapCacheResidentBytes(), cc->GetBootstrapCacheLoadedBytes());
-        cc->OffloadRotationKeys();
-        cc->OffloadBootstrapPrecomputation();
-    }
-    cc->EnableMemoryPlanner(PlannerMode::Prefetch, { .lookahead = 4 });
-    if (globalOnly) {
-        EXPECT_EQ(cc->GetRotationKeyCache(), SIZE_MAX);
-        EXPECT_EQ(cc->GetBootstrapCache(), SIZE_MAX);
-        auto scope = cc->Execution("cold-bootstrap");
-        auto actual = cc->EvalBootstrap(input, mode.iterations, 10);
-        scope.Finish();
-        auto stats = cc->GetMemoryPlannerStats("cold-bootstrap");
-        EXPECT_GT(stats.last.globalEvictions, 0u);
-        EXPECT_EQ(stats.last.prefetches, 0u);
-        ASSERT_EQ_CIPHERTEXT(expected, actual);
-        cc->SetVRAMBudget(SIZE_MAX);
-        cc->SetBootstrapCache(0);
-        cc->SetRotationKeyCache(0);
-        cc->SetCiphertextCache(0);
-    }
-    size_t matrixBytes = 0;
-    for (int repeat = 0; repeat < 4; ++repeat) {
-        if (repeat) {
-            cc->OffloadRotationKeys();
-            cc->SetRotationKeyCache(32ull << 20);
-            cc->SetBootstrapCache(repeat == 3 ? matrixBytes - 1 : 32ull << 20);
-        }
-        cc->ResetMemoryStats();
+    for (int repeat = 0; repeat < 2; ++repeat) {
         const auto loaded = cc->GetBootstrapCacheLoadedBytes();
         input->Offload();
-        auto scope = cc->Execution("bootstrap");
         auto actual = cc->EvalBootstrap(input, mode.iterations, 10);
-        scope.Finish();
-        auto stats = cc->GetMemoryPlannerStats("bootstrap");
-        EXPECT_EQ(stats.replayed, repeat > 0);
-        EXPECT_EQ(stats.reusedTransferPlan, repeat == 2);
-        if (repeat) {
-            EXPECT_EQ(stats.effectiveMode, PlannerMode::Prefetch) << stats.fallback;
-            EXPECT_GT(stats.last.rotationPrefetches, 0u);
-            EXPECT_GT(stats.last.bootstrapPrefetches, 0u);
-            EXPECT_EQ(stats.last.readerStreamWaits, stats.last.bootstrapPrefetches);
-        }
-        if (repeat == 2) {
-            matrixBytes = cc->GetBootstrapCacheResidentBytes();
-            ASSERT_GT(matrixBytes, 1u);
-        }
-        if (repeat == 3)
-            EXPECT_LT(cc->GetBootstrapCacheResidentBytes(), matrixBytes);
-        const auto memoryStats = cc->GetMemoryStats();
-        EXPECT_EQ(memoryStats.bootstrap.h2dBytes, cc->GetBootstrapCacheLoadedBytes() - loaded);
-        EXPECT_EQ(memoryStats.bootstrap.prefetches, stats.last.bootstrapPrefetches);
-        EXPECT_EQ(memoryStats.bootstrap.residentBytes, cc->GetBootstrapCacheResidentBytes());
-        EXPECT_GE(stats.last.loadedBytes, cc->GetBootstrapCacheLoadedBytes() - loaded);
         ASSERT_EQ_CIPHERTEXT(expected, actual);
         EXPECT_GT(cc->GetBootstrapCacheLoadedBytes(), loaded);
         actual->Offload();
@@ -413,21 +354,6 @@ TEST(ForkCacheIntegration, FeFuncBootstrapUnderZeroBudgets) {
         }
         fx.cc->OffloadBootstrapPrecomputation();
         EXPECT_EQ(fx.cc->GetBootstrapCacheResidentBytes(), 0u);
-    }
-
-    fx.cc->SetBootstrapCache(32ull << 20);
-    fx.cc->EnableMemoryPlanner(PlannerMode::Prefetch, { .rotationKeys = false });
-    for (int pass = 0; pass < 2; ++pass) {
-        fx.cc->OffloadBootstrapPrecomputation();
-        auto scope = fx.cc->Execution("functional");
-        auto actual = fx.cc->EvalFEFuncBootstrap(fx.input, sigmoid);
-        scope.Finish();
-        ASSERT_EQ_CIPHERTEXT(expected, actual);
-        const auto stats = fx.cc->GetMemoryPlannerStats("functional");
-        if (pass && devices.size() == 1) {
-            EXPECT_GT(stats.last.bootstrapPrefetches, 0u) << stats.fallback;
-            EXPECT_EQ(stats.last.rotationPrefetches, 0u);
-        }
     }
 }
 

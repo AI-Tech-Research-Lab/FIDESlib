@@ -19,17 +19,12 @@
 #include "Ciphertext.hpp"
 #include "Definitions.hpp"
 #include "KeyPair.hpp"
-#include "MemoryPlanner.hpp"
 #include "Plaintext.hpp"
 #include "PublicKey.hpp"
 #include "Serialize.hpp"
 #include "SeriesPowers.hpp"
 
 namespace fideslib {
-namespace memory {
-class OperandScope;
-}
-
 /// @brief Specialization of CryptoContext for the DCRTPoly representation.
 template <> class CryptoContextImpl<DCRTPoly> {
   public:
@@ -80,39 +75,6 @@ template <> class CryptoContextImpl<DCRTPoly> {
     void SetGPUPlaintextEncoding(bool enable);
     bool GetGPUPlaintextEncoding() const;
 
-    /// Shared soft limit across caches on a single GPU, with or without the planner.
-    /// Set before LoadContext for lazy key and bootstrap snapshots. SIZE_MAX disables it.
-    /// The optional safety margin is included in the total.
-    void SetVRAMBudget(size_t bytes, size_t safetyMargin = 0);
-    size_t GetVRAMBudget() const;
-    size_t GetVRAMSafetyMargin() const;
-
-    /// Single-GPU memory and cache diagnostics, available without a planner.
-    [[nodiscard]] MemoryStats GetMemoryStats() const;
-    /// Start a new measurement interval without changing residency or plans.
-    void ResetMemoryStats();
-
-    /// Record key, bootstrap and operand accesses in named segments.
-    /// The first pass records accesses. By default, eligible single-GPU replays
-    /// prefetch asynchronously. Select NextUse for predictive eviction with demand loads.
-    void EnableMemoryPlanner(PlannerMode mode = PlannerMode::Prefetch, PlannerOptions options = {});
-    /// Assign a stable operand role before a segment. Rebind between iterations.
-    /// Keep a strong reference or unbind the role before the next execution.
-    /// Adding, removing or changing the type of a role clears all recorded plans.
-    void BindPlannerPlaintext(const std::string& role, const Plaintext& pt);
-    void BindPlannerCiphertext(const std::string& role, const Ciphertext<DCRTPoly>& ct);
-    /// Bind the current execution's device result immediately after its producer.
-    void BindPlannerIntermediate(const std::string& role, const Ciphertext<DCRTPoly>& ct);
-    void UnbindPlannerOperand(const std::string& role);
-    void DisableMemoryPlanner();
-    void ClearExecutionPlans();
-    void BeginExecution(const std::string& name);
-    void EndExecution();
-    void AbortExecution();
-    [[nodiscard]] ExecutionScope Execution(const std::string& name);
-    [[nodiscard]] MemoryPlannerStats GetMemoryPlannerStats(const std::string& name) const;
-    void ExportExecutionTrace(const std::string& name, const std::string& path) const;
-
     // ---- Rotation-key VRAM cache ----
 
     /// @brief Cap the VRAM spent on rotation keys to `bytes`, offloading the least recently
@@ -138,13 +100,10 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// @brief Pin (or unpin) a rotation key so the cache never evicts it. Requires the context
     /// to be loaded.
     void PinRotationKey(int index, bool pin = true);
-    /// @brief True once VRAM is reserved, including while an upload is pending.
-    /// Consumers wait on the key's dependencies before reading its limbs.
+    /// @brief Whether the rotation key for `index` currently holds its VRAM limbs.
     bool IsRotationKeyResident(int index) const;
-    /// @brief Rotation-key payload bytes, including outstanding uploads.
+    /// @brief VRAM bytes currently spent on resident rotation keys.
     size_t GetRotationKeyCacheResidentBytes() const;
-    /// Unfinished H2D payloads, already included in the resident byte count.
-    size_t GetRotationKeyCacheInFlightBytes() const;
 
     // ---- Plaintext VRAM cache ----
 
@@ -469,22 +428,11 @@ template <> class CryptoContextImpl<DCRTPoly> {
         int maskRotationStride = 1,
         int rowSize = 0);
 
-  private:
-    friend class memory::OperandScope;
-    std::shared_ptr<memory::Plans> memory_plans;
-    size_t vram_budget = SIZE_MAX, vram_margin = 0;
-    void CheckPlannerAccess() const;
-    void ProtectCacheHandle(uint32_t handle) const;
-    bool CacheHandleInUse(uint32_t handle) const;
-    void AdmitCiphertextAllocation(uint32_t handle);
-    void ReleasePlanner() noexcept;
-
   public:
     // ---- Internal State ----
 
     std::any cpu;
     std::any gpu;
-    std::shared_ptr<memory::Diagnostics> diagnostics;
     /// @brief Whether the context has been loaded to the devices.
     bool loaded = false;
     /// @brief List of devices the context is loaded on.
@@ -586,7 +534,6 @@ template <> class CryptoContextImpl<DCRTPoly> {
         size_t bytes = 0;
         /// @brief This handle's position in `plaintext_lru`.
         std::list<uint32_t>::iterator lru;
-        size_t lastMeasurement = 0, measuredBytes = 0;
     };
 
     std::unordered_map<uint32_t, PlaintextCacheEntry> plaintext_cache;
@@ -627,7 +574,6 @@ template <> class CryptoContextImpl<DCRTPoly> {
         bool resident = true;
         /// @brief Position in `ciphertext_lru`; only valid while `resident`.
         std::list<uint32_t>::iterator lru;
-        size_t lastMeasurement = 0, measuredBytes = 0;
     };
 
     std::unordered_map<uint32_t, CiphertextCacheEntry> ciphertext_cache;

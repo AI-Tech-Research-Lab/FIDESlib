@@ -30,8 +30,6 @@ void KeySwitchingKey::Initialize(RawKeySwitchKey& rkk, const bool lazy) {
         // Rotation-key VRAM cache active: keep only the host snapshot. The limbs are
         // generated on first use (ensureResident), so creating a full set of rotation
         // keys never spikes VRAM by sum(key sizes).
-        if (rkk.r_key.size() != 2 || rkk.r_key_moduli.size() != 2)
-            throw std::invalid_argument("Expected two rotation key polynomials");
         size_t rows = 0, n = 0;
         for (const auto& poly : rkk.r_key)
             for (const auto& digit : poly)
@@ -44,11 +42,7 @@ void KeySwitchingKey::Initialize(RawKeySwitchKey& rkk, const bool lazy) {
         snapshot.first_row.assign(rkk.r_key.size(), {});
         size_t row = 0;
         for (size_t p = 0; p < rkk.r_key.size(); ++p) {
-            if (rkk.r_key[p].size() != snapshot.moduli[p].size())
-                throw std::invalid_argument("Inconsistent rotation key digit count");
             for (const auto& digit : rkk.r_key[p]) {
-                if (digit.size() != snapshot.moduli[p][snapshot.first_row[p].size()].size())
-                    throw std::invalid_argument("Inconsistent rotation key modulus count");
                 snapshot.first_row[p].push_back(row);
                 for (const auto& limb : digit) {
                     if (limb.size() != n)
@@ -93,23 +87,16 @@ void KeySwitchingKey::loadLimbs(RawKeySwitchKey& rkk) {
     synchronizeDevices();
 }
 
-std::vector<std::vector<const uint64_t*>> KeySwitchingKey::snapshotRows(size_t p) const {
-    const auto& moduli = snapshot.moduli.at(p);
-    std::vector<std::vector<const uint64_t*>> rows(moduli.size());
-    for (size_t d = 0; d < moduli.size(); ++d) {
-        const size_t first = snapshot.first_row.at(p).at(d);
-        if (first > snapshot.rows.rows() || moduli[d].size() > snapshot.rows.rows() - first)
-            throw std::invalid_argument("Invalid rotation key snapshot");
-        for (size_t l = 0; l < moduli[d].size(); ++l)
-            rows[d].push_back(snapshot.rows.row(first + l));
-    }
-    return rows;
-}
-
 void KeySwitchingKey::loadLimbsFromSnapshot() {
     allocateLimbs();
-    a.loadDecompDigit(snapshotRows(0), snapshot.rows.rowWords(), snapshot.moduli.at(0));
-    b.loadDecompDigit(snapshotRows(1), snapshot.rows.rowWords(), snapshot.moduli.at(1));
+    RNSPoly* polys[2] = { &a, &b };
+    for (size_t p = 0; p < 2; ++p) {
+        std::vector<std::vector<const uint64_t*>> rows(snapshot.moduli.at(p).size());
+        for (size_t d = 0; d < rows.size(); ++d)
+            for (size_t l = 0; l < snapshot.moduli[p][d].size(); ++l)
+                rows[d].push_back(snapshot.rows.row(snapshot.first_row[p][d] + l));
+        polys[p]->loadDecompDigit(rows, snapshot.rows.rowWords(), snapshot.moduli[p]);
+    }
     // The copies read straight from the pinned snapshot: wait for them before returning.
     synchronizeDevices();
 }
@@ -140,11 +127,14 @@ void KeySwitchingKey::offload() {
     }
     assert(has_snapshot && "Key without a host snapshot cannot be offloaded");
     CKKS::SetCurrentContext(cc);
-    // Prefetched keys have non-default partition streams. Both fused readers
-    // order these streams after their last kernel, so GPUfree can defer reuse.
-    if (!streamOrdered)
-        synchronizeDevices();
-    streamOrdered = false;
+    // KSK limbs are read by kernels enqueued on other partitions'/auxiliary streams
+    // (dotKSK waits on the ksk's stream but launches elsewhere, fused hoisting collects
+    // keys before launching). A full drain is the only way to prove the frees are safe;
+    // offload happens at most once per key per op, so this is acceptable.
+    for (int dev : cc->GPUid) {
+        cudaSetDevice(dev);
+        cudaDeviceSynchronize();
+    }
     for (RNSPoly* poly : { &a, &b }) {
         for (auto& g : poly->GPU)
             g.freeDecompDigitLimbs();
@@ -156,24 +146,14 @@ void KeySwitchingKey::offload() {
     resident = false;
 }
 
-void KeySwitchingKey::ensureResident(bool ordered) {
+void KeySwitchingKey::ensureResident() {
     if (resident) {
         return;
     }
     assert(has_snapshot && "Key without a host snapshot cannot be reloaded");
     CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
     CKKS::SetCurrentContext(cc);
-    // A demand miss in an eligible replay also needs reader fences.
-    // Otherwise a full warm cache could never make room for prefetch.
-    if (ordered) {
-        for (auto* poly : { &a, &b }) {
-            auto& stream = poly->GPU.front().s;
-            if (!stream.ev)
-                stream.init();
-        }
-    }
     loadLimbsFromSnapshot();
-    streamOrdered = ordered;
     resident = true;
 }
 
@@ -211,7 +191,7 @@ for (int j = 0; j < cc.dnum; ++j) {
 
 KeySwitchingKey::KeySwitchingKey(KeySwitchingKey&& k) noexcept
 : my_range(std::move(k.my_range)), keyID(std::move(k.keyID)), cc(k.cc), a(std::move(k.a)), b(std::move(k.b)), snapshot(std::move(k.snapshot)),
-  resident(k.resident), has_snapshot(k.has_snapshot), streamOrdered(k.streamOrdered), limb_bytes(k.limb_bytes) {
+  resident(k.resident), has_snapshot(k.has_snapshot), limb_bytes(k.limb_bytes) {
     // Carry the NVTX lifetime registration over to the destination object.
     CudaNvtxLifetimeUnregisterBytes(loc, &k);
     a.onSizeChanged = [] { CudaNvtxLifetimeRefresh(KeySwitchingKey::loc); };

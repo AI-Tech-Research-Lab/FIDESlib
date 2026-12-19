@@ -4,8 +4,6 @@
 #include "CKKS/BootstrapPrecomputation.cuh"
 #include "CKKS/Ciphertext.cuh"
 #include "CKKS/Context.cuh"
-#include "Memory/Planner.hpp"
-#include "Memory/Diagnostics.hpp"
 #include "CKKS/OpenFheCompat.cuh"
 #include <algorithm>
 #include <cstdlib>
@@ -33,9 +31,6 @@ extern thread_local bool gpufree_presynced; // defined in CudaUtils.cu next to G
 
 namespace FIDESlib::CKKS {
 
-using fideslib::memory::Action;
-using fideslib::memory::Session;
-
 std::atomic_uint64_t next_uid = 0;
 constexpr bool SPLIT_SPECIAL = true;
 
@@ -50,7 +45,7 @@ Context currentContext;
 bool OK = false;
 
 ContextData::ContextData(const Parameters& param_, const std::vector<int>& devs, const int secBits)
-: my_range(loc, LIFETIME), param((CudaNvtxStart(std::string{ sc::current().function_name() }.substr()), param_)), precom(), planner(std::make_shared<fideslib::memory::Device>()), logN(param.logN), N(1 << logN),
+: my_range(loc, LIFETIME), param((CudaNvtxStart(std::string{ sc::current().function_name() }.substr()), param_)), precom(), logN(param.logN), N(1 << logN),
   rescaleTechnique(translateRescalingTechnique(param.scalingTechnique)), L(param.L), logQ(computeLogQ(L, param.primes)), batch(param.batch), GPUid(devs),
   dnum((validateDnum(GPUid, param.dnum) /*, param.dnum*/)), GPUdigits(generateGPUdigits(dnum, GPUid)), prime((param.primes.resize(L + 1), param.primes)),
   meta{ generateMeta(GPUid, dnum, GPUdigits, prime, param) }, logQ_d(computeLogQ_d(dnum, meta, prime)), K(computeK(logQ_d, param.Sprimes, param)),
@@ -784,7 +779,7 @@ void Precomputations::KeyPrecomputations::touch(const int index) {
 
 bool Precomputations::KeyPrecomputations::offloadKey(const int index) {
     auto it = rot_keys.find(index);
-    if (pinned.contains(index) || it == rot_keys.end() || !it->second.isResident() || !it->second.hasSnapshot())
+    if (it == rot_keys.end() || !it->second.isResident() || !it->second.hasSnapshot())
         return false;
     it->second.offload();
     resident_bytes -= it->second.limbBytes();
@@ -796,51 +791,36 @@ bool Precomputations::KeyPrecomputations::offloadKey(const int index) {
     return true;
 }
 
-void Precomputations::KeyPrecomputations::evictToFit(const size_t budget, const size_t incoming, Session* session,
-    const fideslib::memory::Admission* admission) {
-    while (incoming > budget || resident_bytes > budget - incoming) {
-        // Scan LRU first so that ties (including the baseline policy) preserve LRU.
-        auto victim = rot_keys.end();
-        size_t farthest = 0;
+void Precomputations::KeyPrecomputations::evictToFit(const size_t budget, const size_t incoming) {
+    while (resident_bytes + incoming > budget) {
+        bool evicted = false;
         for (auto it = lru_order.rbegin(); it != lru_order.rend(); ++it) {
-            auto key = rot_keys.find(*it);
-            if (pinned.contains(*it) || key == rot_keys.end() || !key->second.isResident() ||
-                !key->second.hasSnapshot() || (admission && admission->heldKeys.contains(&key->second)))
-                continue;
-            const size_t next = session ? session->nextUse(&key->second) : 0;
-            if (victim == rot_keys.end() || fideslib::memory::preferVictim(next, farthest)) {
-                victim = key;
-                farthest = next;
-            }
-            if (!session || !session->predicting() || next == SIZE_MAX)
+            if (!pinned.contains(*it)) {
+                offloadKey(*it); // erases *it from lru_order; we break right away
+                evicted = true;
                 break;
+            }
         }
-        if (victim != rot_keys.end() && session && !victim->second.streamOrdered)
-            ++session->counters.synchronizedEvictions;
-        if (victim == rot_keys.end() || !offloadKey(victim->first))
-            return; // Soft budget, no eligible resident left.
-        if (session)
-            session->observe(Action::Evict, &victim->second);
+        if (!evicted) {
+            // Everything resident is pinned (or has no snapshot): the budget is
+            // unsatisfiable; overshoot it rather than break correctness.
+            return;
+        }
     }
 }
 
-KeySwitchingKey& Precomputations::KeyPrecomputations::ensureResident(const int index, const size_t budget, const bool may_evict, Session* session) {
+KeySwitchingKey& Precomputations::KeyPrecomputations::ensureResident(const int index, const size_t budget, const bool may_evict) {
     auto it = rot_keys.find(index);
     if (it == rot_keys.end())
         throw std::runtime_error("Rotation key " + std::to_string(index) + " not found");
     KeySwitchingKey& ksk = it->second;
-    if (session)
-        session->observe(Action::Require, &ksk, ksk.isResident());
     if (!ksk.isResident()) {
         if (may_evict) {
             // Evict BEFORE loading so peak VRAM stays at budget (+1 key when the budget
             // itself is smaller than a single key).
-            evictToFit(budget, ksk.limbBytes(), session);
+            evictToFit(budget, ksk.limbBytes());
         }
-        fideslib::memory::ManagedAllocation managed(session ? session->workspace.get() : nullptr);
-        ksk.ensureResident(session && session->transfers && session->predicting());
-        if (auto* d = fideslib::memory::Diagnostics::current)
-            fideslib::memory::upload(d->stats.rotationKeys, ksk.limbBytes());
+        ksk.ensureResident();
         resident_bytes += ksk.limbBytes();
     }
     touch(index);
@@ -866,9 +846,6 @@ void Precomputations::KeyPrecomputations::enforceBudget(const size_t budget) {
 }
 
 void ContextData::SetRotationKeyCache(const size_t bytes) {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->invalidate();
     rotation_key_cache_bytes = bytes;
     for (auto& [keyID, kp] : precom.keys) {
         kp.enforceBudget(bytes);
@@ -876,26 +853,18 @@ void ContextData::SetRotationKeyCache(const size_t bytes) {
 }
 
 void ContextData::OffloadRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID) {
-    std::lock_guard lock(planner->mutex);
-    auto* session = planner->current();
     for (auto& [kid, kp] : precom.keys) {
         if (!keyID.empty() && kid != keyID)
             continue;
         for (auto& [idx, ksk] : kp.rot_keys) {
             if (!indexes.empty() && std::find(indexes.begin(), indexes.end(), idx) == indexes.end())
                 continue;
-            if (session)
-                session->observe(Action::Offload, &ksk);
-            if (kp.offloadKey(idx) && session)
-                session->observe(Action::Evict, &ksk);
+            kp.offloadKey(idx);
         }
     }
 }
 
 void ContextData::PinRotationKey(const int index, const bool pin, const KeyHash& keyID) {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->invalidate();
     for (auto& [kid, kp] : precom.keys) {
         if (!keyID.empty() && kid != keyID)
             continue;
@@ -965,23 +934,14 @@ void evictBootstrapCache(ContextData& cc, const size_t budget, const size_t inco
     size_t resident = cc.BootstrapCacheResidentBytes();
     if (resident + incoming <= budget)
         return;
-    auto* session = cc.planner->current();
-    auto* admission = cc.planner->admission();
     std::vector<std::pair<BootCacheBlock*, std::vector<Plaintext>*>> candidates;
     for (auto& [key, precomp] : cc.precom.boot) {
         precomp.forEachBlock([&](BootCacheBlock& block, std::vector<Plaintext>& pts) {
-            if (block.resident && block.hasSnapshot() && &block != keep && (!admission || !admission->heldBlocks.contains(&block)))
+            if (block.resident && block.hasSnapshot() && &block != keep)
                 candidates.emplace_back(&block, &pts);
         });
     }
-    std::sort(candidates.begin(), candidates.end(), [session](const auto& a, const auto& b) {
-        if (session) {
-            const auto left = session->nextUse(a.first);
-            const auto right = session->nextUse(b.first);
-            return fideslib::memory::preferVictim(left, right, a.first->last_use, b.first->last_use, true);
-        }
-        return a.first->last_use > b.first->last_use;
-    });
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first->last_use > b.first->last_use; });
     size_t n = 0;
     while (n < candidates.size() && resident + incoming > budget) {
         resident -= candidates[n].first->bytes;
@@ -989,9 +949,6 @@ void evictBootstrapCache(ContextData& cc, const size_t budget, const size_t inco
     }
     candidates.resize(n);
     freeBootBlocks(cc, candidates);
-    if (session)
-        for (const auto& candidate : candidates)
-            session->observe(Action::Evict, candidate.first);
 }
 
 } // namespace
@@ -1038,27 +995,11 @@ std::vector<const uint64_t*> BootSnapshot::rows(const size_t i) const {
 }
 
 void ContextData::SetBootstrapCache(const size_t bytes) {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->invalidate();
     bootstrap_cache_bytes = bytes;
     evictBootstrapCache(*this, bytes, 0, nullptr);
 }
 
-bool ContextData::EvictOneBootstrapBlock() {
-    const size_t before = BootstrapCacheResidentBytes();
-    if (!before)
-        return false;
-    evictBootstrapCache(*this, before - 1, 0, nullptr);
-    return BootstrapCacheResidentBytes() < before;
-}
-
 void ContextData::OffloadBootstrapPrecomputation() {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current()) {
-        for (const auto& [key, precomp] : precom.boot)
-            precomp.forEachBlock([&](const auto& block, const auto&) { session->observe(Action::Offload, &block); });
-    }
     evictBootstrapCache(*this, 0, 0, nullptr);
 }
 
@@ -1089,29 +1030,13 @@ void ContextData::AdmitBootBlock(BootCacheBlock& block, std::vector<Plaintext>& 
 }
 
 std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std::vector<Plaintext>& pts) {
-    std::lock_guard lock(planner->mutex);
-    auto* session = planner->current();
-    if (auto* admission = planner->admission()) {
-        admission->heldBlocks.insert(&block);
-        if (!block.resident)
-            admission->makeRoom(fideslib::memory::Kind::Bootstrap, block.bytes);
-    }
-    if (session)
-        session->observe(Action::Require, &block, block.resident);
-    if (auto* d = fideslib::memory::Diagnostics::current) {
-        d->block += block.bytes;
-        d->stage = std::max(d->stage, d->block);
-    }
     block.last_use = ++bootstrap_cache_clock;
-    if (block.resident) {
-        advancePrefetch();
+    if (block.resident)
         return pts;
-    }
     assert(block.hasSnapshot() && block.snapshot.size() == pts.size());
     CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
     // Evict BEFORE loading, so VRAM peaks at the budget (+ this group if it does not fit alone).
     evictBootstrapCache(*this, bootstrap_cache_bytes, block.bytes, &block);
-    fideslib::memory::ManagedAllocation managed(planner->active ? planner->active->workspace.get() : nullptr);
     for (size_t i = 0; i < pts.size(); ++i) {
         // What Plaintext::load(RawPlainText) does, reading the limbs from the snapshot buffer.
         const BootSnapshot::Entry& e = block.snapshot.entry(i);
@@ -1123,76 +1048,20 @@ std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std
     }
     block.resident = true;
     bootstrap_cache_loaded_bytes += block.bytes;
-    if (auto* d = fideslib::memory::Diagnostics::current)
-        fideslib::memory::upload(d->stats.bootstrap, block.bytes);
     synchronizeContextDevices(*this);
-    advancePrefetch();
     return pts;
 }
 
-void ContextData::ReleaseBootBlock(BootCacheBlock& block) {
-    std::lock_guard lock(planner->mutex);
-    auto* session = planner->current();
-    if (auto* admission = planner->admission())
-        admission->heldBlocks.erase(&block);
-    if (auto* d = fideslib::memory::Diagnostics::current)
-        d->block -= std::min(d->block, block.bytes);
-    if (session) {
-        session->observe(Action::Release, &block);
-        advancePrefetch();
-    }
-}
-
-void ContextData::advancePrefetch() {
-    std::lock_guard lock(planner->mutex);
-    auto* session = planner->current();
-    if (session && !rotation_key_eviction_hold)
-        session->advance();
-}
-
-void ContextData::beginRotationGroup() {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->observe(Action::BeginGroup);
-    ++rotation_key_eviction_hold;
-}
-
-void ContextData::endRotationGroup() noexcept {
-    std::lock_guard lock(planner->mutex);
-    --rotation_key_eviction_hold;
-    if (auto* d = fideslib::memory::Diagnostics::current; d && !rotation_key_eviction_hold) {
-        d->group.clear();
-        d->keys = 0;
-    }
-    if (!rotation_key_eviction_hold && planner->admission())
-        planner->admission()->heldKeys.clear();
-    if (planner->active)
-        planner->active->observe(Action::EndGroup);
-}
-
 KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID) {
-    std::lock_guard lock(planner->mutex);
-    auto* session = planner->current();
-    auto& set = precom.keys.at(keyID);
-    if (auto* admission = planner->admission()) {
-        auto key = set.rot_keys.find(index);
-        if (key != set.rot_keys.end()) {
-            // A fused kernel needs all previously acquired keys until dispatch.
-            if (rotation_key_eviction_hold)
-                admission->heldKeys.insert(&key->second);
-            if (!key->second.isResident())
-                admission->makeRoom(fideslib::memory::Kind::Rotation, key->second.limbBytes());
-        }
+
+    if (!precom.keys.at(keyID).rot_keys.contains(index)) {
+        throw std::runtime_error("Rotation index " + std::to_string(index) + " not found");
     }
-    auto& result = set.ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0, session);
-    if (auto* d = fideslib::memory::Diagnostics::current)
-        d->rotation(&result, result.limbBytes(), rotation_key_eviction_hold != 0);
-    return result;
+
+    return precom.keys.at(keyID).ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
 }
 
 KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID, int slots, int& actual_index) {
-    std::lock_guard lock(planner->mutex);
-    planner->current();
     if (index != 2 * N - 1) {
         // Handle conjugate key independently
         index = index % (N / 2);
@@ -1221,24 +1090,18 @@ KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID, in
     }
 
     actual_index = index;
-    return GetRotationKey(index, keyID);
+    return precom.keys.at(keyID).ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
 }
 
 void ContextData::AddRotationKey(int index, KeySwitchingKey&& ksk) {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->invalidate();
-    ++planner->revision;
     // index = index % (cc.N / 2);
     while (index < 0)
         index += this->N / 2;
     if (!precom.keys.contains(ksk.keyID))
         precom.keys[ksk.keyID] = Precomputations::KeyPrecomputations{};
     const KeyHash keyID = ksk.keyID;
-    auto& keys = precom.keys.at(keyID);
-    auto [it, inserted] = keys.rot_keys.try_emplace(index, std::move(ksk));
-    if (inserted)
-        keys.registerKey(index, it->second);
+    precom.keys.at(keyID).rot_keys.emplace(index, std::move(ksk));
+    precom.keys.at(keyID).registerKey(index, precom.keys.at(keyID).rot_keys.at(index));
 }
 
 bool ContextData::HasRotationKey(int index, const KeyHash& keyID) {
@@ -1272,10 +1135,6 @@ KeySwitchingKey& ContextData::GetEvalKey(const KeyHash& keyID) {
 }
 
 void ContextData::AddBootPrecomputation(int slots, BootstrapPrecomputation&& precomp) {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->invalidate();
-    ++planner->revision;
 
     {
         // Sized from the bytes each group recorded when it was built: under a bootstrap-cache
@@ -1585,10 +1444,6 @@ void ContextData::clearAuxilarPoly() {
 }
 
 void ContextData::clearAutomorphismKeys(const KeyHash& KeyID) {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->invalidate();
-    ++planner->revision;
     for (auto& i : precom.keys) {
         if (KeyID.empty() || KeyID == i.first) {
             i.second.rot_keys.clear();
@@ -1606,10 +1461,6 @@ void ContextData::clearEvalMultKeys(const KeyHash& KeyID) {
 }
 
 void ContextData::clearBootPrecomputation(const int slots) {
-    std::lock_guard lock(planner->mutex);
-    if (auto* session = planner->current())
-        session->invalidate();
-    ++planner->revision;
     if (slots == -1)
         precom.boot.clear();
     else {

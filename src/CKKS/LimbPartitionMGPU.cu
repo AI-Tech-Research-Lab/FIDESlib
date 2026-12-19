@@ -5,7 +5,6 @@
 #include <stdexcept>
 
 #include "CKKS/Context.cuh"
-#include "Memory/Temporary.cuh"
 #include "CKKS/Conv.cuh"
 #include "CKKS/ElemenwiseBatchKernels.cuh"
 #include "CKKS/LimbPartition.cuh"
@@ -413,7 +412,7 @@ void LimbPartition::dotKSKfusedMGPU(LimbPartition& out2, const LimbPartition& di
     };
 
     vector_gpu digits{ .size = cc.dnum * 6 };
-    TemporaryMallocAsync(&digits.data, digits.size * sizeof(void**), s.ptr());
+    cudaMallocAsync(&digits.data, digits.size * sizeof(void**), s.ptr());
     // VectorGPU<void**> digits(s, cc.dnum * 6, device);
     std::vector<void**> h_digits(cc.dnum * 6, nullptr);
     LimbPartition& out1 = *this;
@@ -456,7 +455,7 @@ void LimbPartition::dotKSKfusedMGPU(LimbPartition& out2, const LimbPartition& di
                 out1.limbptr.data, out1.SPECIALlimbptr.data, out2.limbptr.data, out2.SPECIALlimbptr.data, digits.data, i, id, num_special, 0);
         }
     }
-    TemporaryFreeAsync(digits.data, s.ptr());
+    cudaFreeAsync(digits.data, s.ptr());
     // digits.free(s);
 
     src.getS().wait(s);
@@ -482,7 +481,7 @@ void LimbPartition::fusedHoistRotate(int n,
     };
 
     vector_gpu digits{ .size = n * cc.dnum * 6 + cc.dnum * 6 + 4 * n + n };
-    TemporaryMallocAsync(&digits.data, digits.size * sizeof(void**), s.ptr());
+    cudaMallocAsync(&digits.data, digits.size * sizeof(void**), s.ptr());
 
     // VectorGPU<void**> digits(s, n * cc.dnum * 6 + cc.dnum * 6 + 4 * n + n, device);
     std::vector<void**> h_digits(n * cc.dnum * 6 + cc.dnum * 6 + 4 * n + n, nullptr);
@@ -498,12 +497,10 @@ void LimbPartition::fusedHoistRotate(int n,
     s.wait(src_c0.getS());
     s.wait(src_c1.getS());
     for (int i = 0; i < n; ++i) {
+        // s.wait(ksk_a[i]->s);
+        // s.wait(ksk_b[i]->s);
         s.wait(c0[i]->s);
         s.wait(c1[i]->s);
-    }
-    for (int i = 0; i < n; ++i) {
-        s.wait(ksk_a[i]->s);
-        s.wait(ksk_b[i]->s);
     }
     const int limbsize = *level + 1;
 
@@ -586,16 +583,12 @@ void LimbPartition::fusedHoistRotate(int n,
     src_c1.getS().wait(s);
     src_c0.getS().wait(s);
     for (int i = 0; i < n; ++i) {
-        // Keys loaded during prefetch replay may have private stream events. Join the reader
-        // before any pool reuse or rewrite of the key's pointer tables.
-        if (ksk_a[i]->s.ev)
-            ksk_a[i]->s.wait(s);
-        if (ksk_b[i]->s.ev)
-            ksk_b[i]->s.wait(s);
+        //  ksk_a[i]->s.wait(s);
+        //  ksk_b[i]->s.wait(s);
         c0[i]->s.wait(s);
         c1[i]->s.wait(s);
     }
-    TemporaryFreeAsync(digits.data, s.ptr());
+    cudaFreeAsync(digits.data, s.ptr());
     // digits.free(s);
 }
 
@@ -672,7 +665,7 @@ void LimbPartition::modup_ksk_moddown_mgpu(LimbPartition& c0,
     if (exec_old != map_exec.end()) {
         digits = exec_old->second.digits;
     } else {
-        TemporaryMallocAsync(&digits, 6 * cc.dnum * sizeof(void**), s.ptr());
+        cudaMallocAsync(&digits, 6 * cc.dnum * sizeof(void**), s.ptr());
         // digits = std::make_shared<VectorGPU<void**>>(s, 5 * cc.dnum, device);
     }
     CudaCheckErrorModNoSync;
@@ -1898,7 +1891,7 @@ std::cout << c1.bufferLIMB << " " << c1.bufferGATHER << " " << c1.bufferDECOMPan
     // the ones inside single-GPU bootstrapping). Captured graphs retain their table
     // for replay, so it must stay alive on that path.
     if (!GRAPH_CAPTURE) {
-        TemporaryFreeAsync(digits, s.ptr());
+        cudaFreeAsync(digits, s.ptr());
         CudaCheckErrorModNoSync;
     }
     cudaEventDestroy(ev);

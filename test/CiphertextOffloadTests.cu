@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
-#include <stdexcept>
 #include <string_view>
 
 namespace FIDESlib::Testing {
@@ -265,7 +264,7 @@ INSTANTIATE_TEST_SUITE_P(CiphertextOffloadTests, CiphertextOffloadTest, testing:
 //     (VectorGPU::free() -> GPUfree(cache=true)); with the pool's release threshold pinned
 //     to UINT64_MAX it keeps that memory, so free VRAM barely moves.
 //   * TrimGPUMemoryPool() then hands the now-idle pool slabs back, so free VRAM jumps up.
-// The allocator reclaims memory a whole slab at a time (1 GiB by default), so we allocate a small batch
+// The allocator reclaims memory a whole ~1 GiB slab at a time, so we allocate a small batch
 // at a large ring (each ciphertext spans ~90 x 1 MiB limbs) -- enough to fill a couple of
 // slabs exclusively with these ciphertexts' limbs, which trim can then release.
 class CiphertextBulkOffloadTest : public GeneralParametrizedTest {
@@ -345,74 +344,6 @@ TEST_P(CiphertextBulkOffloadTest, TrimReclaimsOffloadedVRAM) {
 }
 
 INSTANTIATE_TEST_SUITE_P(CiphertextBulkOffloadTests, CiphertextBulkOffloadTest, testing::Values(tparams64_17_flex));
-
-namespace {
-void checkSlabs(const char* setting, int bytes, size_t chunksPerSlab, size_t count) {
-    unsetenv("FIDESLIB_DISABLE_SLAB_POOL");
-    if (setting)
-        setenv("FIDESLIB_SLAB_SIZE_MIB", setting, 1);
-    else
-        unsetenv("FIDESLIB_SLAB_SIZE_MIB");
-    const int device = ::devices.back();
-    ASSERT_EQ(cudaSetDevice(device), cudaSuccess);
-    std::vector<void*> ptrs;
-    for (size_t i = 0; i < count; ++i)
-        ptrs.push_back(GPUmalloc(device, bytes, nullptr, true));
-    auto verify = [&](size_t slabs, size_t live) {
-        const auto buckets = GPUmemoryPoolStats(device);
-        ASSERT_EQ(buckets.size(), 1u);
-        const auto& b = buckets.front();
-        EXPECT_EQ(b.slabCount, slabs);
-        EXPECT_EQ(b.totalChunks, slabs * chunksPerSlab);
-        EXPECT_EQ(b.reservedBytes, slabs * chunksPerSlab * bytes);
-        EXPECT_EQ(b.liveChunks, live);
-        EXPECT_EQ(b.freeChunks, b.totalChunks - live);
-    };
-    verify((count + chunksPerSlab - 1) / chunksPerSlab, count);
-    void* survivor = ptrs[count / 2];
-    ASSERT_EQ(cudaMemsetAsync(survivor, 0x5a, bytes, nullptr), cudaSuccess);
-    for (void* p : ptrs)
-        if (p != survivor)
-            GPUfree(p, device, bytes, nullptr, true);
-    GPUtrim(device);
-    verify(1, 1);
-    unsigned char value = 0;
-    ASSERT_EQ(cudaMemcpy(&value, survivor, 1, cudaMemcpyDeviceToHost), cudaSuccess);
-    EXPECT_EQ(value, 0x5a);
-    GPUfree(survivor, device, bytes, nullptr, true);
-    GPUtrim(device);
-    verify(0, 0);
-}
-} // namespace
-
-TEST(GPUMemoryPoolDeathTest, SlabSizingAndTrim) {
-    // Re-exec for each process-wide configuration, including after CUDA initialization.
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    auto run = [](const char* setting, int bytes, size_t chunks, size_t count) {
-        EXPECT_EXIT({
-            checkSlabs(setting, bytes, chunks, count);
-            std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
-        }, ::testing::ExitedWithCode(EXIT_SUCCESS), "");
-    };
-    run(nullptr, 1 << 20, 1024, 2);
-    run("0", 1 << 16, 1, 256);
-    run("0", 1 << 12, 1024, 2);
-    run("3", 1 << 20, 3, 10);
-    run("5", 2 << 20, 2, 5);
-    run("1", 2 << 20, 1, 3);
-}
-
-TEST(GPUMemoryPoolDeathTest, RejectInvalidSlabSizes) {
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT({
-        unsetenv("FIDESLIB_DISABLE_SLAB_POOL");
-        for (const char* setting : { "-1", "3MB", "18446744073709551615", "18446744073709551616" }) {
-            setenv("FIDESLIB_SLAB_SIZE_MIB", setting, 1);
-            EXPECT_THROW(GPUmalloc(0, 1 << 20, nullptr, true), std::invalid_argument);
-        }
-        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
-    }, ::testing::ExitedWithCode(EXIT_SUCCESS), "");
-}
 
 TEST(GPUMemoryPool, DirectTrimPreservesLiveAllocations) {
     const char* mode = std::getenv("FIDESLIB_DISABLE_SLAB_POOL");

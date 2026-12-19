@@ -263,6 +263,29 @@ size_t CryptoContextImpl<DCRTPoly>::GetRotationKeyCacheResidentBytes() const {
     return context_gpu->RotationKeyCacheResidentBytes();
 }
 
+size_t CryptoContextImpl<DCRTPoly>::PrefetchRotationKeys(const std::vector<int>& indexes) {
+    FIDESlib::CudaNvtxRange r("API");
+    if (!this->loaded) {
+        OPENFHE_THROW("CryptoContext not loaded to any device");
+    }
+    auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
+    return context_gpu->PrefetchRotationKeys(indexes);
+}
+
+std::vector<int> CryptoContextImpl<DCRTPoly>::TakeRotationKeyUses() {
+    if (!this->loaded)
+        return {};
+    auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
+    return context_gpu->TakeRotationKeyUses();
+}
+
+std::vector<double> CryptoContextImpl<DCRTPoly>::GetRotationKeyLoadStats() const {
+    if (!this->loaded)
+        return { 0, 0, 0, 0 };
+    auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
+    return context_gpu->RotationKeyLoadStats();
+}
+
 // ---- Plaintext VRAM cache ----
 
 void CryptoContextImpl<DCRTPoly>::SetPlaintextCache(const size_t bytes) {

@@ -78,6 +78,11 @@ struct Precomputations {
         void resetCacheBookkeeping();
         /** Immediately evict down to `budget` (runtime budget change). */
         void enforceBudget(size_t budget);
+
+        /** Keys asked for through ensureResident since the last takeUses(), in first-use order. */
+        std::vector<int> used_order;
+        std::set<int> used;
+        std::vector<int> takeUses();
     };
 
     std::map<KeyHash, KeyPrecomputations> keys;
@@ -264,6 +269,16 @@ class ContextData {
     [[nodiscard]] bool IsRotationKeyResident(int index, const KeyHash& keyID = {}) const;
     /** Sum of VRAM bytes currently spent on resident rotation keys (all key sets). */
     [[nodiscard]] size_t RotationKeyCacheResidentBytes() const;
+    /** Upload and download rotation keys ahead of use. `indexes` (stored indexes, as TakeRotationKeyUses() returns them) is the
+     * order the next operations will want them in; the longest prefix that fits the budget is kept: every other resident key
+     * goes back to host RAM, then the missing ones upload on a copy stream without blocking, and each key's first use waits
+     * for its own upload only. Synchronizes the device first, so VRAM the pool hands to the uploads is idle. Pinned and
+     * snapshot-less keys stay and count against the budget. Returns how many keys it started uploading. */
+    size_t PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID = {});
+    /** The rotation keys operations asked for since the last call, in first-use order (stored indexes). */
+    std::vector<int> TakeRotationKeyUses();
+    /** {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them}, cumulative. */
+    [[nodiscard]] std::vector<double> RotationKeyLoadStats() const;
     /** }@ */
 
     /** @name Bootstrap-precomputation VRAM cache
@@ -321,6 +336,13 @@ class ContextData {
     size_t rotation_key_cache_bytes = SIZE_MAX;
     /** Depth of active RotationKeyEvictionHold scopes. */
     int rotation_key_eviction_hold = 0;
+    /** Non-blocking stream the rotation-key prefetches upload on (single GPU), created on first use. */
+    cudaStream_t key_copy_stream = nullptr;
+    /** RotationKeyLoadStats() counters, bumped by KeySwitchingKey. */
+    double key_sync_loads = 0;
+    double key_sync_seconds = 0;
+    double key_prefetches = 0;
+    double key_wait_seconds = 0;
     /** Kind GetBootPrecomputation(slots) resolves to; set by BootPrecomputationScope. */
     BootPrecomputationKind boot_precomputation_kind = BootPrecomputationKind::REGULAR;
     /** @endcond */

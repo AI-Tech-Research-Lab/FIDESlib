@@ -822,9 +822,20 @@ KeySwitchingKey& Precomputations::KeyPrecomputations::ensureResident(const int i
         }
         ksk.ensureResident();
         resident_bytes += ksk.limbBytes();
+    } else if (ksk.uploadPending()) {
+        ksk.ensureResident();   // a prefetched key: wait for its own upload
     }
+    if (used.insert(index).second)
+        used_order.push_back(index);
     touch(index);
     return ksk;
+}
+
+std::vector<int> Precomputations::KeyPrecomputations::takeUses() {
+    std::vector<int> out = std::move(used_order);
+    used_order.clear();
+    used.clear();
+    return out;
 }
 
 void Precomputations::KeyPrecomputations::registerKey(const int index, KeySwitchingKey& ksk) {
@@ -1050,6 +1061,75 @@ std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std
     bootstrap_cache_loaded_bytes += block.bytes;
     synchronizeContextDevices(*this);
     return pts;
+}
+
+size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID) {
+    CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
+    size_t issued = 0;
+    for (auto& [kid, kp] : precom.keys) {
+        if (!keyID.empty() && kid != keyID)
+            continue;
+        // keys that cannot leave: pinned, or no snapshot to come back from
+        auto stays = [&](int idx, const KeySwitchingKey& ksk) { return kp.pinned.contains(idx) || !ksk.hasSnapshot(); };
+        size_t bytes = 0;
+        for (const auto& [idx, ksk] : kp.rot_keys)
+            if (ksk.isResident() && stays(idx, ksk))
+                bytes += ksk.limbBytes();
+        // the longest prefix of the wanted order that fits the budget
+        std::vector<int> plan;
+        std::set<int> keep;
+        for (int idx : indexes) {
+            auto it = kp.rot_keys.find(idx);
+            if (it == kp.rot_keys.end() || keep.contains(idx))
+                continue;
+            if (!(it->second.isResident() && stays(idx, it->second))) {
+                if (bytes + it->second.limbBytes() > rotation_key_cache_bytes)
+                    break;
+                bytes += it->second.limbBytes();
+            }
+            keep.insert(idx);
+            plan.push_back(idx);
+        }
+        // download in advance: everything resident the plan does not keep
+        for (auto& [idx, ksk] : kp.rot_keys)
+            if (ksk.isResident() && !keep.contains(idx) && !stays(idx, ksk))
+                kp.offloadKey(idx);
+        // upload in advance, on the copy stream, after one device sync so recycled VRAM is idle
+        bool synced = false;
+        for (int idx : plan) {
+            KeySwitchingKey& ksk = kp.rot_keys.at(idx);
+            if (ksk.isResident())
+                continue;
+            if (!synced) {
+                synchronizeContextDevices(*this);
+                if (key_copy_stream == nullptr && GPUid.size() == 1) {
+                    cudaSetDevice(GPUid[0]);
+                    cudaStreamCreateWithFlags(&key_copy_stream, cudaStreamNonBlocking);
+                }
+                synced = true;
+            }
+            ksk.prefetch(key_copy_stream);
+            kp.resident_bytes += ksk.limbBytes();
+            ++issued;
+        }
+        // the first-needed key ends most recent, so a miss evicts the far ones first
+        for (auto it = plan.rbegin(); it != plan.rend(); ++it)
+            kp.touch(*it);
+    }
+    return issued;
+}
+
+std::vector<int> ContextData::TakeRotationKeyUses() {
+    std::vector<int> out;
+    for (auto& [kid, kp] : precom.keys) {
+        std::vector<int> part = kp.takeUses();
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+}
+
+std::vector<double> ContextData::RotationKeyLoadStats() const {
+    return { key_sync_loads, key_sync_seconds, key_prefetches, key_wait_seconds };
 }
 
 KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID) {

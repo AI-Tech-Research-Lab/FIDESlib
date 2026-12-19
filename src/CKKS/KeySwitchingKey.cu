@@ -5,8 +5,10 @@
 #include "CKKS/Context.cuh"
 #include "CKKS/KeySwitchingKey.cuh"
 #include "CKKS/RNSPoly.cuh"
+#include <chrono>
 #include <cstring>
 #include <set>
+#include <utility>
 #include <source_location>
 #include <stdexcept>
 #if defined(__clang__)
@@ -87,15 +89,19 @@ void KeySwitchingKey::loadLimbs(RawKeySwitchKey& rkk) {
     synchronizeDevices();
 }
 
+std::vector<std::vector<const uint64_t*>> KeySwitchingKey::snapshotRows(const size_t p) const {
+    std::vector<std::vector<const uint64_t*>> rows(snapshot.moduli.at(p).size());
+    for (size_t d = 0; d < rows.size(); ++d)
+        for (size_t l = 0; l < snapshot.moduli[p][d].size(); ++l)
+            rows[d].push_back(snapshot.rows.row(snapshot.first_row[p][d] + l));
+    return rows;
+}
+
 void KeySwitchingKey::loadLimbsFromSnapshot() {
     allocateLimbs();
     RNSPoly* polys[2] = { &a, &b };
     for (size_t p = 0; p < 2; ++p) {
-        std::vector<std::vector<const uint64_t*>> rows(snapshot.moduli.at(p).size());
-        for (size_t d = 0; d < rows.size(); ++d)
-            for (size_t l = 0; l < snapshot.moduli[p][d].size(); ++l)
-                rows[d].push_back(snapshot.rows.row(snapshot.first_row[p][d] + l));
-        polys[p]->loadDecompDigit(rows, snapshot.rows.rowWords(), snapshot.moduli[p]);
+        polys[p]->loadDecompDigit(snapshotRows(p), snapshot.rows.rowWords(), snapshot.moduli[p]);
     }
     // The copies read straight from the pinned snapshot: wait for them before returning.
     synchronizeDevices();
@@ -125,6 +131,7 @@ void KeySwitchingKey::offload() {
     if (!resident) {
         return;
     }
+    awaitUpload();
     assert(has_snapshot && "Key without a host snapshot cannot be offloaded");
     CKKS::SetCurrentContext(cc);
     // KSK limbs are read by kernels enqueued on other partitions'/auxiliary streams
@@ -148,13 +155,55 @@ void KeySwitchingKey::offload() {
 
 void KeySwitchingKey::ensureResident() {
     if (resident) {
+        awaitUpload();
         return;
     }
     assert(has_snapshot && "Key without a host snapshot cannot be reloaded");
     CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
     CKKS::SetCurrentContext(cc);
+    const auto t0 = std::chrono::steady_clock::now();
     loadLimbsFromSnapshot();
+    cc->key_sync_loads += 1;
+    cc->key_sync_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     resident = true;
+}
+
+void KeySwitchingKey::prefetch(cudaStream_t copy) {
+    if (resident) {
+        return;
+    }
+    assert(has_snapshot && "Key without a host snapshot cannot be prefetched");
+    CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
+    CKKS::SetCurrentContext(cc);
+    allocateLimbs();
+    // a and b share their shape, so b goes the way a went
+    const bool async = cc->GPUid.size() == 1 && a.GPU[0].loadDecompDigitAsync(snapshotRows(0), snapshot.rows.rowWords(), snapshot.moduli[0], copy);
+    if (async) {
+        [[maybe_unused]] const bool both = b.GPU[0].loadDecompDigitAsync(snapshotRows(1), snapshot.rows.rowWords(), snapshot.moduli[1], copy);
+        assert(both);
+    } else {
+        a.loadDecompDigit(snapshotRows(0), snapshot.rows.rowWords(), snapshot.moduli[0]);
+        b.loadDecompDigit(snapshotRows(1), snapshot.rows.rowWords(), snapshot.moduli[1]);
+        synchronizeDevices();
+        cc->key_sync_loads += 1;
+    }
+    if (async) {
+        cudaEventCreateWithFlags(&upload, cudaEventDisableTiming);
+        cudaEventRecord(upload, copy);
+        cc->key_prefetches += 1;
+    }
+    resident = true;
+}
+
+void KeySwitchingKey::awaitUpload() {
+    if (upload == nullptr) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaEventSynchronize(upload);
+    cudaEventDestroy(upload);
+    upload = nullptr;
+    cc->key_wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void KeySwitchingKey::InitializeSparse(RawKeySwitchKey& rkk) {
@@ -191,7 +240,7 @@ for (int j = 0; j < cc.dnum; ++j) {
 
 KeySwitchingKey::KeySwitchingKey(KeySwitchingKey&& k) noexcept
 : my_range(std::move(k.my_range)), keyID(std::move(k.keyID)), cc(k.cc), a(std::move(k.a)), b(std::move(k.b)), snapshot(std::move(k.snapshot)),
-  resident(k.resident), has_snapshot(k.has_snapshot), limb_bytes(k.limb_bytes) {
+  resident(k.resident), has_snapshot(k.has_snapshot), limb_bytes(k.limb_bytes), upload(std::exchange(k.upload, nullptr)) {
     // Carry the NVTX lifetime registration over to the destination object.
     CudaNvtxLifetimeUnregisterBytes(loc, &k);
     a.onSizeChanged = [] { CudaNvtxLifetimeRefresh(KeySwitchingKey::loc); };
@@ -200,6 +249,11 @@ KeySwitchingKey::KeySwitchingKey(KeySwitchingKey&& k) noexcept
 }
 
 KeySwitchingKey::~KeySwitchingKey() {
+    // the limbs go back to the pool below, so an upload still writing them has to land first
+    if (upload != nullptr) {
+        cudaEventSynchronize(upload);
+        cudaEventDestroy(upload);
+    }
     // Drop the registry entry while both members (a, b) are still alive.
     CudaNvtxLifetimeUnregisterBytes(loc, this);
 }

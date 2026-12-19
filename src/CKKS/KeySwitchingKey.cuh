@@ -68,13 +68,27 @@ class KeySwitchingKey {
      * alone cannot prove safety. */
     void offload();
 
-    /** (Re)generate the VRAM limbs from the host snapshot. No-op if resident.
-     * Synchronizes before returning, since callers launch kernels right after. */
+    /** (Re)generate the VRAM limbs from the host snapshot, synchronizing before returning, since callers launch kernels right after.
+     * If resident from a prefetch(), wait for that key's own upload instead (a no-op once it has landed). */
     void ensureResident();
+
+    /** Start regenerating the VRAM limbs from the host snapshot on `copy` and return without waiting: the key counts as resident at once,
+     * and ensureResident() waits for this upload alone, not for the device. No-op if resident. The caller must make sure VRAM the pool hands over is idle
+     * (ContextData::PrefetchRotationKeys synchronizes first). Multi-GPU or 32-bit limbs take the synchronous path. */
+    void prefetch(cudaStream_t copy);
+
+    /** Whether a prefetch() upload has not been waited for yet. */
+    [[nodiscard]] bool uploadPending() const {
+        return upload != nullptr;
+    }
 
   private:
     void loadLimbs(RawKeySwitchKey& rkk);
     void loadLimbsFromSnapshot();
+    /** The [digit][limb] host rows of poly p (0 = a, 1 = b) in the snapshot. */
+    [[nodiscard]] std::vector<std::vector<const uint64_t*>> snapshotRows(size_t p) const;
+    /** Block until the prefetch() upload has landed, then drop its event. No-op without one. */
+    void awaitUpload();
     /** Allocate the DECOMP/DIGIT limbs (and, multi-GPU, the regular ones) before an upload. */
     void allocateLimbs();
     /** Wait for every device of the context: uploads from pinned memory are asynchronous and
@@ -82,6 +96,7 @@ class KeySwitchingKey {
     void synchronizeDevices();
     [[nodiscard]] size_t computeLimbBytes() const;
     size_t limb_bytes = 0;
+    cudaEvent_t upload = nullptr;   ///< recorded on the copy stream after a prefetch() upload
 
   public:
     // Sparse secret-encapsulation (GHS) switching key: a/b live over the sparse basis Ql*P' and

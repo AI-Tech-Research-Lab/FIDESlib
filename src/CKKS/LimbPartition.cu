@@ -1299,6 +1299,44 @@ void LimbPartition::loadDecompDigit(const std::vector<std::vector<const uint64_t
     }
 }
 
+bool LimbPartition::loadDecompDigitAsync(const std::vector<std::vector<const uint64_t*>>& data, const size_t n, const std::vector<std::vector<uint64_t>>& moduli,
+                                         cudaStream_t copy) {
+    // the single-GPU path of loadDecompDigit with every copy on `copy`; 32-bit limbs would need a host conversion, so they are left to it
+    if (cc.GPUid.size() != 1)
+        return false;
+    for (const auto* group : { &DECOMPlimb, &DIGITlimb })
+        for (const auto& digit : *group)
+            for (const auto& j : digit)
+                if (j.index() != U64)
+                    return false;
+    cudaSetDevice(device);
+    auto upload = [&](std::vector<std::vector<LimbImpl>>& group) {
+        for (size_t i = 0; i < DECOMPmeta.size(); ++i) {
+            for (auto& j : group.at(i)) {
+                for (size_t k = 0; k < data.at(i).size(); ++k) {
+                    if (cc.precom.constants[id].primes[PRIMEID(j)] == moduli.at(i).at(k)) {
+                        auto& l = std::get<U64>(j);
+                        assert(n <= l.v.size);
+                        cudaMemcpyAsync(l.v.data, data.at(i).at(k), n * sizeof(uint64_t), cudaMemcpyHostToDevice, copy);
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    upload(DECOMPlimb);
+    std::vector<void*> cpu_ptr(MAXP, nullptr);
+    for (size_t i = 0; i < DECOMPmeta.size(); ++i)
+        for (auto& j : DECOMPlimb.at(i))
+            for (size_t k = 0; k < meta.size(); ++k)
+                if (PRIMEID(j) == meta.at(k).id)
+                    cpu_ptr[k] = std::get<U64>(j).v.data;
+    // a pageable source: staged before the call returns, so the local vector may go
+    cudaMemcpyAsync(limbptr.data, cpu_ptr.data(), cpu_ptr.size() * sizeof(void*), cudaMemcpyHostToDevice, copy);
+    upload(DIGITlimb);
+    return true;
+}
+
 /** TODO: deprecate towards fused version */
 
 void LimbPartition::dotKSK(const LimbPartition& src, const LimbPartition& ksk, const bool inplace, const LimbPartition* limbsrc) {

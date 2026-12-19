@@ -104,6 +104,14 @@ template <> class CryptoContextImpl<DCRTPoly> {
     bool IsRotationKeyResident(int index) const;
     /// @brief VRAM bytes currently spent on resident rotation keys.
     size_t GetRotationKeyCacheResidentBytes() const;
+    /// @brief Upload and download rotation keys ahead of use: `indexes` (as TakeRotationKeyUses() returns them) is the order the next
+    /// operations want them in; the prefix that fits the budget stays or starts uploading on a copy stream, every other resident key
+    /// goes back to host RAM. A key's first use waits for its own upload only. Synchronizes the device first. Returns the uploads started.
+    size_t PrefetchRotationKeys(const std::vector<int>& indexes);
+    /// @brief The rotation keys operations asked for since the last call, in first-use order.
+    std::vector<int> TakeRotationKeyUses();
+    /// @brief {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them}, cumulative.
+    std::vector<double> GetRotationKeyLoadStats() const;
 
     // ---- Plaintext VRAM cache ----
 

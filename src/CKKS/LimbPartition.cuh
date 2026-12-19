@@ -240,6 +240,9 @@ DECOMPlimbptr(std::move(lp.DECOMPlimbptr))
     void loadDecompDigit(const std::vector<std::vector<std::vector<uint64_t>>>& data, const std::vector<std::vector<uint64_t>>& moduli);
     /** Same, from host pointers of `n` words per limb ([digit][limb]). */
     void loadDecompDigit(const std::vector<std::vector<const uint64_t*>>& data, size_t n, const std::vector<std::vector<uint64_t>>& moduli);
+    /** Same upload with every copy on `copy` and nothing else waited on or recorded: single GPU and 64-bit limbs only, false (nothing issued) otherwise.
+     * The caller makes sure the limbs' VRAM is idle and orders the readers after `copy`. */
+    bool loadDecompDigitAsync(const std::vector<std::vector<const uint64_t*>>& data, size_t n, const std::vector<std::vector<uint64_t>>& moduli, cudaStream_t copy);
 
     void dotKSK(const LimbPartition& src, const LimbPartition& ksk, const bool inplace = false, const LimbPartition* limbsrc = nullptr);
 

@@ -343,6 +343,9 @@ class ContextData {
     /** Make a group resident (evicting others to fit the budget) right before a linear
      * transform consumes it. Returns `pts`. */
     std::vector<Plaintext>& AcquireBootBlock(BootCacheBlock& block, std::vector<Plaintext>& pts);
+    /** The linear transform reading `block` is enqueued and its result is `ct`: a later eviction frees the group after
+     * those reads, with no device drain. */
+    void ReleaseBootBlock(BootCacheBlock& block, Ciphertext& ct);
     /** }@ */
 
     /** @cond */

@@ -70,6 +70,7 @@ void FIDESlib::CKKS::EvalLinearTransform(Ciphertext& ctxt, int slots, bool decod
             }
         }
         LinearTransform(ctxt, slots, bStep, Aptr, 1, 0);
+        cc.ReleaseBootBlock(decode ? LT.cacheInvA : LT.cacheA, ctxt);
     }
 }
 
@@ -152,6 +153,7 @@ void FIDESlib::CKKS::EvalCoeffsToSlots(Ciphertext& ctxt, int slots, bool decode)
                               << " stride=" << stride << " offset=" << offset << " pt0.slots=" << (step.A.empty() ? -1 : step.A[0].slots) << "\n";
                 }
                 { LinearTransform(ctxt, step.slots, step.bStep, Aptr, stride, offset); }
+                cc.ReleaseBootBlock(step.cache, ctxt);
             }
         }
     }

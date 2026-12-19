@@ -946,13 +946,38 @@ void synchronizeContextDevices(const ContextData& cc) {
     cudaSetDevice(current);
 }
 
-/** Free the device limbs of every plaintext in the groups. Synchronizes first. */
+/** The distinct streams the group's limbs (and partitions, with `partitions`) live on. */
+std::set<Stream*> bootBlockStreams(std::vector<Plaintext>& pts, const bool partitions) {
+    std::set<Stream*> streams;
+    for (auto& pt : pts) {
+        for (auto& g : pt.c0.GPU) {
+            if (partitions)
+                streams.insert(&g.s);
+            for (auto& l : g.limb)
+                streams.insert(&STREAM(l));
+            for (auto& l : g.SPECIALlimb)
+                streams.insert(&STREAM(l));
+        }
+    }
+    return streams;
+}
+
+/** Free the device limbs of every plaintext in the groups: after the reads recorded in `done`, or after a device drain
+ * for a group without one (never read, or several GPUs). */
 void freeBootBlocks(const ContextData& cc, const std::vector<std::pair<BootCacheBlock*, std::vector<Plaintext>*>>& blocks) {
     if (blocks.empty())
         return;
-    synchronizeContextDevices(cc);
-    FIDESlib::gpufree_presynced = true;
+    bool drain = false;
+    for (auto& [block, pts] : blocks)
+        drain |= block->done == nullptr;
+    if (drain)
+        synchronizeContextDevices(cc);
+    FIDESlib::gpufree_presynced = drain;
     for (auto& [block, pts] : blocks) {
+        // every stream a limb is freed on waits for the last reads
+        if (!drain)
+            for (Stream* st : bootBlockStreams(*pts, true))
+                cudaStreamWaitEvent(st->ptr(), block->done);
         for (auto& pt : *pts) {
             pt.c0.freeSpecialLimbs();
             pt.c0.freeGPU();
@@ -1118,8 +1143,38 @@ std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std
     }
     block.resident = true;
     bootstrap_cache_loaded_bytes += block.bytes;
-    synchronizeContextDevices(*this);
+    if (GPUid.size() != 1) {
+        synchronizeContextDevices(*this);
+        return pts;
+    }
+    // readers wait only on the first plaintext's partition stream of each batch (LimbPartition::LTdotProductPtBatch),
+    // so every partition stream waits for every upload
+    Stream& join = pts.front().c0.GPU[0].s;
+    for (Stream* st : bootBlockStreams(pts, false))
+        join.wait(*st);
+    for (auto& pt : pts)
+        pt.c0.GPU[0].s.wait(join);
+    if (block.done == nullptr)
+        cudaEventCreateWithFlags(&block.done, cudaEventDisableTiming);
+    cudaEventRecord(block.done, join.ptr());
     return pts;
+}
+
+void ContextData::ReleaseBootBlock(BootCacheBlock& block, Ciphertext& ct) {
+    if (GPUid.size() != 1)
+        return;
+    // the transform's result depends on every read of the group, so its streams come after them
+    Stream& r = ct.c0.GPU[0].s;
+    r.wait(ct.c1.GPU[0].s);
+    for (RNSPoly* poly : { &ct.c0, &ct.c1 }) {
+        for (auto& l : poly->GPU[0].limb)
+            r.wait(STREAM(l));
+        for (auto& l : poly->GPU[0].SPECIALlimb)
+            r.wait(STREAM(l));
+    }
+    if (block.done == nullptr)
+        cudaEventCreateWithFlags(&block.done, cudaEventDisableTiming);
+    cudaEventRecord(block.done, r.ptr());
 }
 
 size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID, const size_t reserve) {

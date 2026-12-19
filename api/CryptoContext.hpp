@@ -230,6 +230,14 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// @brief Total bytes the cache has reloaded from host RAM since LoadContext(). Its growth
     /// over one bootstrap is the host->device traffic the budget costs per bootstrap.
     size_t GetBootstrapCacheLoadedBytes() const;
+    /// @brief Total device bytes ever uploaded for cached plaintexts (first loads and re-uploads after eviction).
+    size_t GetPlaintextLoadedBytes() const {
+        return this->plaintext_loaded_bytes;
+    }
+    /// @brief The part of GetPlaintextLoadedBytes() spent re-uploading plaintexts the cache had evicted.
+    size_t GetPlaintextReloadedBytes() const {
+        return this->plaintext_reloaded_bytes;
+    }
     /// @brief Evict every bootstrap matrix that has a host snapshot now. The next bootstrap
     /// reloads what it needs. Requires the context to be loaded.
     void OffloadBootstrapPrecomputation();
@@ -557,6 +565,8 @@ template <> class CryptoContextImpl<DCRTPoly> {
     size_t plaintext_cache_bytes = SIZE_MAX;
     /// @brief VRAM bytes held by the plaintexts currently in `device_plaintexts`.
     size_t plaintext_resident_bytes = 0;
+    size_t plaintext_loaded_bytes = 0;
+    size_t plaintext_reloaded_bytes = 0;
 
     /// @brief Cache bookkeeping for one device plaintext.
     struct PlaintextCacheEntry {

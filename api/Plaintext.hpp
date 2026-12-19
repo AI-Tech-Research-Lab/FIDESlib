@@ -69,6 +69,8 @@ class PlaintextImpl {
     uint32_t gpu = 0;
     /// @brief Flag indicating whether the plaintext is loaded to the devices.
     bool loaded = false;
+    /// @brief Set once the plaintext cache has dropped its device copy: its next upload is a re-upload.
+    bool evicted = false;
     /// @brief Parent context for device management.
     CryptoContext<DCRTPoly> parent_context;
     /// @brief Rounded encoding coefficients the GPU finishes encoding from (see

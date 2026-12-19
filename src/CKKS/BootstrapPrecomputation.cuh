@@ -72,6 +72,10 @@ struct BootCacheBlock {
     size_t bytes = 0;
     /** Value of ContextData::bootstrap_cache_clock at the group's last use. */
     uint64_t last_use = 0;
+    /** One GPU only: recorded after the upload, then after the linear transform that last read the group
+     * (ContextData::ReleaseBootBlock). Eviction frees after it instead of draining the device; null until then.
+     * Shortcut: never destroyed, one per group. */
+    cudaEvent_t done = nullptr;
 
     [[nodiscard]] bool hasSnapshot() const {
         return !snapshot.empty();

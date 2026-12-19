@@ -406,6 +406,9 @@ void CryptoContextImpl<DCRTPoly>::TrackPlaintext(const uint32_t handle, const Pl
     this->plaintext_lru.push_front(handle);
     this->plaintext_cache.emplace(handle, PlaintextCacheEntry{ std::weak_ptr<PlaintextImpl>(pt), bytes, this->plaintext_lru.begin() });
     this->plaintext_resident_bytes += bytes;
+    this->plaintext_loaded_bytes += bytes;
+    if (pt->evicted)
+        this->plaintext_reloaded_bytes += bytes;
 }
 
 void CryptoContextImpl<DCRTPoly>::UntrackPlaintext(const uint32_t handle) {
@@ -436,6 +439,7 @@ bool CryptoContextImpl<DCRTPoly>::OffloadPlaintextHandle(const uint32_t handle) 
         // The next operation taking this plaintext re-uploads it from the host encoding.
         owner->loaded = false;
         owner->gpu = 0;
+        owner->evicted = true;
     }
     // Drops the registry's reference to the device plaintext (and its bookkeeping, through
     // UntrackPlaintext). If an operation in flight still holds a reference, the VRAM comes

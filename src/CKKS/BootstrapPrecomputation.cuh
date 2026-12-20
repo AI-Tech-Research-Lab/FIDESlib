@@ -76,6 +76,9 @@ struct BootCacheBlock {
      * (ContextData::ReleaseBootBlock). Eviction frees after it instead of draining the device; null until then.
      * Shortcut: never destroyed, one per group. */
     cudaEvent_t done = nullptr;
+    /** Uploaded on the copy stream ahead of use (ContextData::prefetchAhead): `done` marks the upload, which the readers'
+     * streams wait for when the group is acquired. */
+    bool pending = false;
 
     [[nodiscard]] bool hasSnapshot() const {
         return !snapshot.empty();

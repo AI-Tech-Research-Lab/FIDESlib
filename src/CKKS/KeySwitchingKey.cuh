@@ -63,9 +63,9 @@ class KeySwitchingKey {
 
     /** Free every VRAM limb of a and b, keeping the host snapshot for a later
      * ensureResident(). No-op if already offloaded. Requires has_snapshot.
-     * Synchronizes every device first: KSK limbs are read by kernels enqueued on other
-     * partitions'/auxiliary streams (dotKSK, fused hoisting), so stream-ordered frees
-     * alone cannot prove safety. */
+     * KSK limbs are read by kernels enqueued on other partitions'/auxiliary streams (dotKSK,
+     * fused hoisting), so stream-ordered frees alone cannot prove safety: one GPU fences the
+     * pool behind every stream (GPUfence), several GPUs synchronize. */
     void offload();
 
     /** (Re)generate the VRAM limbs from the host snapshot, synchronizing before returning, since callers launch kernels right after.
@@ -73,8 +73,8 @@ class KeySwitchingKey {
     void ensureResident();
 
     /** Start regenerating the VRAM limbs from the host snapshot on `copy` and return without waiting: the key counts as resident at once,
-     * and ensureResident() waits for this upload alone, not for the device. No-op if resident. The caller must make sure VRAM the pool hands over is idle
-     * (ContextData::PrefetchRotationKeys synchronizes first). Multi-GPU or 32-bit limbs take the synchronous path. */
+     * and ensureResident() waits for this upload alone, not for the device. No-op if resident. The copies wait for the previous users of the memory the pool hands over
+     * (GPUorderAfterPool). Multi-GPU or 32-bit limbs take the synchronous path. */
     void prefetch(cudaStream_t copy);
 
     /** Whether a prefetch() upload has not been waited for yet. */

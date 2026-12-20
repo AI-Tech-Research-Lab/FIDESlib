@@ -161,8 +161,10 @@ class RNSPoly {
     void evalLinearWSumComplex(uint32_t n, std::vector<const RNSPoly*>& vec, std::vector<uint64_t>& w, bool with_bias);
     void loadConstant(const std::vector<std::vector<uint64_t>>& vector1, const std::vector<uint64_t>& vector2, int slots = -1, bool compress = false);
     /** Load already compressed, optionally pinned rows of 2*slots words. The caller
-     * must keep them alive until all upload streams have completed. */
-    void loadConstant(const std::vector<const uint64_t*>& rows, size_t n, const std::vector<uint64_t>& moduli, int slots = -1, bool compress = false);
+     * must keep them alive until all upload streams have completed. With `copy` (one GPU, 64-bit limbs)
+     * every copy goes on that stream, after the pool's handoffs, instead of on the limbs' streams. */
+    void loadConstant(const std::vector<const uint64_t*>& rows, size_t n, const std::vector<uint64_t>& moduli, int slots = -1, bool compress = false,
+                      cudaStream_t copy = nullptr);
     void rotateModupDotKSK(RNSPoly& poly, RNSPoly& poly1, const KeySwitchingKey& key);
     void squareModupDotKSK(RNSPoly& c0, RNSPoly& c1, const KeySwitchingKey& key);
     void generatePartialSpecialLimbs(int slots);

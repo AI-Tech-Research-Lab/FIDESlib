@@ -16,6 +16,9 @@
 #include <iostream>
 #include <list>
 #include <set>
+#include <string>
+#include <tuple>
+#include <unordered_map>
 
 #ifdef NCCL
 #include "nccl.h"
@@ -78,11 +81,6 @@ struct Precomputations {
         void resetCacheBookkeeping();
         /** Immediately evict down to `budget` (runtime budget change). */
         void enforceBudget(size_t budget);
-
-        /** Keys asked for through ensureResident since the last takeUses(), in first-use order. */
-        std::vector<int> used_order;
-        std::set<int> used;
-        std::vector<int> takeUses();
 
         /** Keys an operation may still be about to read, which reclaim() leaves alone: those fetched while a
          * RotationKeyEvictionHold is active (a fused operation launches after fetching all of them), and the last
@@ -278,14 +276,6 @@ class ContextData {
     [[nodiscard]] bool IsRotationKeyResident(int index, const KeyHash& keyID = {}) const;
     /** Sum of VRAM bytes currently spent on resident rotation keys (all key sets). */
     [[nodiscard]] size_t RotationKeyCacheResidentBytes() const;
-    /** Upload and download rotation keys ahead of use. `indexes` (stored indexes, as TakeRotationKeyUses() returns them) is the
-     * order the next operations will want them in; the longest prefix that fits the budget is kept: every other resident key
-     * goes back to host RAM, then the missing ones upload on a copy stream without blocking, and each key's first use waits
-     * for its own upload only. Synchronizes the device first, so VRAM the pool hands to the uploads is idle. Pinned and
-     * snapshot-less keys stay and count against the budget. Returns how many keys it started uploading. */
-    size_t PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID = {}, size_t reserve = 0);
-    /** The rotation keys operations asked for since the last call, in first-use order (stored indexes). */
-    std::vector<int> TakeRotationKeyUses();
     /** {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them}, cumulative. */
     [[nodiscard]] std::vector<double> RotationKeyLoadStats() const;
     /** {ciphertext offloads, their seconds, reloads, their seconds, bytes offloaded}, cumulative. */
@@ -326,6 +316,20 @@ class ContextData {
     size_t ReclaimCaches(size_t bytes);
     /** The last RotationKeyEvictionHold ended: the keys it fetched become evictable again. */
     void endRotationHold();
+
+    /** @name Per-operation schedule of rotation keys and bootstrap groups
+     * Under a VRAM budget on one GPU. Every key and group an operation asks for is logged, per step; from the second step of
+     * a kind on, the last step of that kind is replayed: the keys and groups of the next accesses, up to a quarter of the
+     * budget, upload on a copy stream, nearest first, as soon as they fit, and the room comes from resident ones needed later
+     * than the upload (or never), farthest first. The reclaimer evicts in the same order. A replay that no longer matches costs
+     * misses, which load on demand.
+     * @{ */
+    /** A step of `kind` ("train", "eval", ...) starts: the step running so far becomes the one its kind replays. */
+    void BeginMemoryStep(const std::string& kind);
+    /** {accesses, of them where the replay expected them, keys prefetched, groups prefetched, evictions for a prefetch, evictions
+     * for the allocator during a replay}, cumulative. */
+    [[nodiscard]] std::vector<double> MemoryScheduleStats() const;
+    /** }@ */
     /** Sum of VRAM bytes currently held by resident groups (every slot count). */
     [[nodiscard]] size_t BootstrapCacheResidentBytes() const;
 
@@ -355,8 +359,32 @@ class ContextData {
     size_t rotation_key_cache_bytes = SIZE_MAX;
     /** Depth of active RotationKeyEvictionHold scopes. */
     int rotation_key_eviction_hold = 0;
-    /** Non-blocking stream the rotation-key prefetches upload on (single GPU), created on first use. */
+    /** Non-blocking stream the prefetches upload on (single GPU), created on first use. */
     cudaStream_t key_copy_stream = nullptr;
+    struct MemorySchedule {
+        std::map<std::string, std::vector<uint64_t>> steps;      // step kind -> the accesses of its last step, in order
+        std::string kind;                                         // the step running, empty before the first
+        std::vector<uint64_t> trace;                              // its accesses so far
+        const std::vector<uint64_t>* replay = nullptr;            // the step it replays, null on a kind's first step
+        std::unordered_map<uint64_t, std::vector<uint32_t>> at;   // replay positions of each key and group
+        size_t cursor = 0;                                        // replay position of the next access
+        size_t base = 0;                                          // live VRAM after the last access's prefetch
+        size_t growth = 0;                                        // most live VRAM one operation added over that, so far
+        std::unordered_map<uint64_t, std::pair<BootCacheBlock*, std::vector<Plaintext>*>> groups;  // id -> bootstrap group
+        double accesses = 0, in_order = 0, key_prefetches = 0, group_prefetches = 0, evictions = 0, reclaimed = 0;
+    } schedule;
+    /** Log an access of a key (its stored index) or a group (bootItem) that is now resident, then prefetch what follows it. */
+    void scheduleAccess(uint64_t item);
+    /** Accesses from the replay cursor to the item's next use, wrapping into the next step; SIZE_MAX if the replay has none. */
+    [[nodiscard]] size_t nextUse(uint64_t item) const;
+    /** Start the uploads of the keys and groups the replay needs next. */
+    void prefetchAhead();
+    /** Resident keys and groups no operation is using, farthest next use first, as (next use, item, bytes). */
+    std::vector<std::tuple<size_t, uint64_t, size_t>> evictionCandidates();
+    /** Offload a key or group; returns its bytes, 0 if it was not resident. */
+    size_t evictItem(uint64_t item);
+    /** The copy stream of the prefetches, created on first use. */
+    cudaStream_t copyStream();
     /** RotationKeyLoadStats() counters, bumped by KeySwitchingKey. */
     double key_sync_loads = 0;
     double key_sync_seconds = 0;

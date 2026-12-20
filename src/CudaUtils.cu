@@ -683,6 +683,23 @@ std::mutex reclaim_run_lock;
 thread_local bool in_reclaim = false;
 // reserved bytes when making room last came up short (0: it did not); the next try waits for budget/16 more
 std::atomic<size_t> room_short_at[MAXG];
+// bytes handed out and not yet freed (reserved less idle), and their peak since GPUresetLivePeak()
+std::atomic<size_t> vram_live[MAXG];
+std::atomic<size_t> vram_live_peak[MAXG];
+
+static void addLive(const int device, const size_t bytes) {
+    const size_t now = vram_live[device].fetch_add(bytes) + bytes;
+    size_t peak = vram_live_peak[device].load();
+    while (now > peak && !vram_live_peak[device].compare_exchange_weak(peak, now)) {
+    }
+}
+
+// floored at 0: a foreign buffer freed into the pool (see above) was never added
+static void subLive(const int device, const size_t bytes) {
+    size_t now = vram_live[device].load();
+    while (!vram_live[device].compare_exchange_weak(now, now - std::min(now, bytes))) {
+    }
+}
 
 static void addReserved(const int device, const size_t bytes) {
     const size_t now = vram_reserved[device].fetch_add(bytes) + bytes;
@@ -697,6 +714,7 @@ static void recordDirect(const int device, void* ptr, const size_t bytes) {
         direct_bytes[device][ptr] = bytes;
     }
     addReserved(device, bytes);
+    addLive(device, bytes);
 }
 
 static void forgetDirect(const int device, void* ptr) {
@@ -710,6 +728,7 @@ static void forgetDirect(const int device, void* ptr) {
         direct_bytes[device].erase(it);
     }
     vram_reserved[device].fetch_sub(bytes);
+    subLive(device, bytes);
 }
 
 /// Give every slab whose slices are all back in the free lists to CUDA. Call with mempool_lock[device] held. The
@@ -801,13 +820,14 @@ size_t GPUreleaseIdle(const int device) {
     return releaseIdleSlabs(device);
 }
 
-size_t GPUidleBytes(const int device) {
+size_t GPUidleBytes(const int device, const size_t min_chunk) {
     if (SlabPoolDisabled())
         return 0;
     std::lock_guard lock(mempool_lock[device]);
     size_t idle = 0;
     for (const auto& [bytes, chunks] : size_to_memory[device])
-        idle += chunks.size() * static_cast<size_t>(bytes);
+        if (static_cast<size_t>(bytes) >= min_chunk)
+            idle += chunks.size() * static_cast<size_t>(bytes);
     return idle;
 }
 
@@ -818,6 +838,18 @@ void GPUsetBudget(const int device, const size_t bytes) {
 size_t GPUbudget(const int device) {
     const size_t b = vram_budget[device].load();
     return b == 0 ? SIZE_MAX : b;
+}
+
+size_t GPUliveBytes(const int device) {
+    return vram_live[device].load();
+}
+
+size_t GPUlivePeak(const int device) {
+    return vram_live_peak[device].load();
+}
+
+void GPUresetLivePeak(const int device) {
+    vram_live_peak[device] = vram_live[device].load();
 }
 
 size_t GPUreservedBytes(const int device) {
@@ -971,6 +1003,7 @@ void* GPUmalloc(int device, int bytes, cudaStream_t stream, bool cache) {
         CudaCheckErrorModNoSync;
         ptr = free_limb.back();
         free_limb.pop_back();
+        addLive(device, bytes);
         return ptr;
     }
 
@@ -1014,12 +1047,49 @@ void GPUfree(void* ptr, int device, int bytes, cudaStream_t stream, bool cache) 
             s[device].wait(stream);
         CudaCheckErrorModNoSync;
         free_limb.emplace_back(ptr);
+        subLive(device, bytes);
         return;
     }
 #endif
 
     cudaFreeAsync(ptr, stream);
     forgetDirect(device, ptr);
+}
+
+__global__ void fenceKernel() {}
+
+cudaEvent_t fence_ev[MAXG];
+
+void GPUfence(const int device) {
+    int current;
+    cudaGetDevice(&current);
+    cudaSetDevice(device);
+    // the legacy stream waits for every blocking stream, so its kernel ends after all work enqueued so far
+    fenceKernel<<<1, 1, 0, cudaStreamLegacy>>>();
+    std::lock_guard lock(mempool_lock[device]);
+    if (s[device].ptr() == nullptr)
+        s[device].init();
+    if (fence_ev[device] == nullptr)
+        cudaEventCreateWithFlags(&fence_ev[device], cudaEventDisableTiming);
+    cudaEventRecord(fence_ev[device], cudaStreamLegacy);
+    // every later handoff waits on the pool stream, so memory freed from here on is reused after the fence
+    cudaStreamWaitEvent(s[device].ptr(), fence_ev[device]);
+    cudaSetDevice(current);
+}
+
+void GPUpoolWait(const int device, cudaEvent_t event) {
+    std::lock_guard lock(mempool_lock[device]);
+    if (s[device].ptr() == nullptr)
+        s[device].init();
+    cudaStreamWaitEvent(s[device].ptr(), event);
+}
+
+void GPUorderAfterPool(const int device, cudaStream_t stream) {
+    std::lock_guard lock(mempool_lock[device]);
+    if (s[device].ptr() == nullptr)
+        s[device].init();
+    s[device].record();
+    cudaStreamWaitEvent(stream, s[device].ev);
 }
 
 void GPUtrim(int device) {

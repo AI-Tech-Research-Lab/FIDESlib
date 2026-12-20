@@ -146,11 +146,12 @@ template void Limb<uint32_t>::load_convert<uint64_t>(const std::vector<uint64_t>
 
 template void Limb<uint64_t>::load_convert<uint64_t>(const std::vector<uint64_t>& dat_raw);
 
-template <typename T> template <typename Q> void Limb<T>::load_convert(const Q* src, const size_t n) {
+template <typename T> template <typename Q> void Limb<T>::load_convert(const Q* src, const size_t n, cudaStream_t copy) {
     assert(n <= v.size);
     if constexpr (std::is_same_v<T, Q>) {
-        cudaMemcpyAsync(v.data, src, n * sizeof(T), cudaMemcpyHostToDevice, stream.ptr());
+        cudaMemcpyAsync(v.data, src, n * sizeof(T), cudaMemcpyHostToDevice, copy ? copy : stream.ptr());
     } else {
+        assert(copy == nullptr);
         std::vector<T> dat(n);
         for (size_t i = 0; i < n; ++i)
             dat[i] = static_cast<T>(src[i]);
@@ -158,9 +159,9 @@ template <typename T> template <typename Q> void Limb<T>::load_convert(const Q* 
     }
 }
 
-template void Limb<uint32_t>::load_convert<uint64_t>(const uint64_t* src, size_t n);
+template void Limb<uint32_t>::load_convert<uint64_t>(const uint64_t* src, size_t n, cudaStream_t copy);
 
-template void Limb<uint64_t>::load_convert<uint64_t>(const uint64_t* src, size_t n);
+template void Limb<uint64_t>::load_convert<uint64_t>(const uint64_t* src, size_t n, cudaStream_t copy);
 
 template <typename T> template <typename Q> void Limb<T>::store_convert(std::vector<Q>& dat_raw) {
     if (dat_raw.size() == 0)

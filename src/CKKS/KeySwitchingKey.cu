@@ -131,16 +131,25 @@ void KeySwitchingKey::offload() {
     if (!resident) {
         return;
     }
+    if (upload != nullptr && cc->GPUid.size() == 1) {
+        // a prefetch may still be landing: the pool hands the limbs out again after it, with no host wait
+        GPUpoolWait(cc->GPUid[0], upload);
+        cudaEventDestroy(upload);
+        upload = nullptr;
+    }
     awaitUpload();
     assert(has_snapshot && "Key without a host snapshot cannot be offloaded");
     CKKS::SetCurrentContext(cc);
-    // KSK limbs are read by kernels enqueued on other partitions'/auxiliary streams
-    // (dotKSK waits on the ksk's stream but launches elsewhere, fused hoisting collects
-    // keys before launching). A full drain is the only way to prove the frees are safe;
-    // offload happens at most once per key per op, so this is acceptable.
+    // KSK limbs are read by kernels enqueued on other partitions'/auxiliary streams (dotKSK waits on the ksk's stream but
+    // launches elsewhere, fused hoisting collects keys before launching): the limbs are reused only after a fence over
+    // every stream, or a full drain with several GPUs
     for (int dev : cc->GPUid) {
-        cudaSetDevice(dev);
-        cudaDeviceSynchronize();
+        if (cc->GPUid.size() == 1) {
+            GPUfence(dev);
+        } else {
+            cudaSetDevice(dev);
+            cudaDeviceSynchronize();
+        }
     }
     for (RNSPoly* poly : { &a, &b }) {
         for (auto& g : poly->GPU)
@@ -177,6 +186,9 @@ void KeySwitchingKey::prefetch(cudaStream_t copy) {
     CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
     CKKS::SetCurrentContext(cc);
     allocateLimbs();
+    // the copies write memory the pool may have just recycled: they wait for its previous users
+    if (cc->GPUid.size() == 1)
+        GPUorderAfterPool(cc->GPUid[0], copy);
     // a and b share their shape, so b goes the way a went
     const bool async = cc->GPUid.size() == 1 && a.GPU[0].loadDecompDigitAsync(snapshotRows(0), snapshot.rows.rowWords(), snapshot.moduli[0], copy);
     if (async) {

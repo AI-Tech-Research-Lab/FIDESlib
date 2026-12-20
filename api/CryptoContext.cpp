@@ -268,20 +268,19 @@ size_t CryptoContextImpl<DCRTPoly>::GetRotationKeyCacheResidentBytes() const {
     return context_gpu->RotationKeyCacheResidentBytes();
 }
 
-size_t CryptoContextImpl<DCRTPoly>::PrefetchRotationKeys(const std::vector<int>& indexes, const size_t reserve) {
+void CryptoContextImpl<DCRTPoly>::BeginMemoryStep(const std::string& kind) {
     FIDESlib::CudaNvtxRange r("API");
-    if (!this->loaded) {
-        OPENFHE_THROW("CryptoContext not loaded to any device");
-    }
+    if (!this->loaded)
+        return;
     auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
-    return context_gpu->PrefetchRotationKeys(indexes, {}, reserve);
+    context_gpu->BeginMemoryStep(kind);
 }
 
-std::vector<int> CryptoContextImpl<DCRTPoly>::TakeRotationKeyUses() {
+std::vector<double> CryptoContextImpl<DCRTPoly>::GetMemoryScheduleStats() const {
     if (!this->loaded)
-        return {};
-    auto& context_gpu = std::any_cast<FIDESlib::CKKS::Context&>(this->gpu);
-    return context_gpu->TakeRotationKeyUses();
+        return { 0, 0, 0, 0, 0, 0 };
+    auto& context_gpu = std::any_cast<const FIDESlib::CKKS::Context&>(this->gpu);
+    return context_gpu->MemoryScheduleStats();
 }
 
 std::vector<double> CryptoContextImpl<DCRTPoly>::GetCiphertextTransferStats() const {
@@ -333,6 +332,12 @@ void CryptoContextImpl<DCRTPoly>::ApplyVRAMBudget() {
 }
 
 size_t CryptoContextImpl<DCRTPoly>::ReclaimVRAM(const size_t bytes) {
+    // the allocation that needs room may belong to another context's operation, and evicting makes this context the current one
+    // (its constants on the device): that operation goes on with its own context once this returns
+    struct Restore {
+        FIDESlib::CKKS::Context cc = FIDESlib::CKKS::GetCurrentContext();
+        ~Restore() { FIDESlib::CKKS::SetCurrentContext(cc); }
+    } restore;
     size_t freed = 0;
     // plaintexts first, least recently used first; none while an operation holds raw pointers to some
     while (freed < bytes && this->plaintext_cache_hold == 0) {

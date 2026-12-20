@@ -11,6 +11,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "../parallel_for.hpp"
@@ -825,8 +826,6 @@ KeySwitchingKey& Precomputations::KeyPrecomputations::ensureResident(const int i
     } else if (ksk.uploadPending()) {
         ksk.ensureResident();   // a prefetched key: wait for its own upload
     }
-    if (used.insert(index).second)
-        used_order.push_back(index);
     touch(index);
     // may_evict is false exactly while a RotationKeyEvictionHold is active
     if (may_evict) {
@@ -850,13 +849,6 @@ size_t Precomputations::KeyPrecomputations::reclaim(const size_t bytes) {
     for (const int idx : victims)
         offloadKey(idx);
     return freed;
-}
-
-std::vector<int> Precomputations::KeyPrecomputations::takeUses() {
-    std::vector<int> out = std::move(used_order);
-    used_order.clear();
-    used.clear();
-    return out;
 }
 
 void Precomputations::KeyPrecomputations::registerKey(const int index, KeySwitchingKey& ksk) {
@@ -983,6 +975,7 @@ void freeBootBlocks(const ContextData& cc, const std::vector<std::pair<BootCache
             pt.c0.freeGPU();
         }
         block->resident = false;
+        block->pending = false;
     }
     FIDESlib::gpufree_presynced = false;
 }
@@ -1008,6 +1001,23 @@ void evictBootstrapCache(ContextData& cc, const size_t budget, const size_t inco
     }
     candidates.resize(n);
     freeBootBlocks(cc, candidates);
+}
+
+/** Schedule id of a bootstrap group: its address with the top bit set (a key's id is its stored index). */
+uint64_t bootItem(const BootCacheBlock& block) {
+    return (uint64_t{ 1 } << 63) | reinterpret_cast<uintptr_t>(&block);
+}
+
+bool isBootItem(const uint64_t item) {
+    return (item >> 63) != 0;
+}
+
+/** The key a schedule id names. Shortcut: the first key set holding the index; contexts normally hold one. */
+std::pair<Precomputations::KeyPrecomputations*, KeySwitchingKey*> findKey(Precomputations& precom, const uint64_t item) {
+    for (auto& [kid, kp] : precom.keys)
+        if (const auto it = kp.rot_keys.find(static_cast<int>(item)); it != kp.rot_keys.end())
+            return { &kp, &it->second };
+    return { nullptr, nullptr };
 }
 
 } // namespace
@@ -1064,6 +1074,16 @@ void ContextData::OffloadBootstrapPrecomputation() {
 
 size_t ContextData::ReclaimCaches(const size_t bytes) {
     size_t freed = 0;
+    // with a replay, keys and groups alike go farthest next use first
+    if (schedule.replay != nullptr) {
+        for (const auto& [next, item, item_bytes] : evictionCandidates()) {
+            if (freed >= bytes)
+                break;
+            freed += evictItem(item);
+            schedule.reclaimed += 1;
+        }
+        return freed;
+    }
     for (auto& [keyID, kp] : precom.keys) {
         if (freed >= bytes)
             break;
@@ -1126,8 +1146,16 @@ void ContextData::AdmitBootBlock(BootCacheBlock& block, std::vector<Plaintext>& 
 
 std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std::vector<Plaintext>& pts) {
     block.last_use = ++bootstrap_cache_clock;
-    if (block.resident)
+    if (block.resident) {
+        // prefetched on the copy stream: every stream a reader may wait on waits for the upload, on the GPU
+        if (block.pending) {
+            for (Stream* st : bootBlockStreams(pts, true))
+                cudaStreamWaitEvent(st->ptr(), block.done);
+            block.pending = false;
+        }
+        scheduleAccess(bootItem(block));
         return pts;
+    }
     assert(block.hasSnapshot() && block.snapshot.size() == pts.size());
     CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
     // Evict BEFORE loading, so VRAM peaks at the budget (+ this group if it does not fit alone).
@@ -1145,6 +1173,7 @@ std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std
     bootstrap_cache_loaded_bytes += block.bytes;
     if (GPUid.size() != 1) {
         synchronizeContextDevices(*this);
+        scheduleAccess(bootItem(block));
         return pts;
     }
     // readers wait only on the first plaintext's partition stream of each batch (LimbPartition::LTdotProductPtBatch),
@@ -1157,6 +1186,7 @@ std::vector<Plaintext>& ContextData::AcquireBootBlock(BootCacheBlock& block, std
     if (block.done == nullptr)
         cudaEventCreateWithFlags(&block.done, cudaEventDisableTiming);
     cudaEventRecord(block.done, join.ptr());
+    scheduleAccess(bootItem(block));
     return pts;
 }
 
@@ -1177,86 +1207,208 @@ void ContextData::ReleaseBootBlock(BootCacheBlock& block, Ciphertext& ct) {
     cudaEventRecord(block.done, r.ptr());
 }
 
-size_t ContextData::PrefetchRotationKeys(const std::vector<int>& indexes, const KeyHash& keyID, const size_t reserve) {
-    CudaNvtxRange r(std::string{ sc::current().function_name() }.substr());
-    size_t issued = 0;
-    // under a VRAM budget, prefetched keys get what is left after everything but evictable keys, less the reserve
-    // the next operations are expected to allocate (shortcut: the first device's budget, enough for one GPU)
-    size_t room = SIZE_MAX;
-    if (const size_t budget = GPUbudget(GPUid[0]); budget != SIZE_MAX) {
-        size_t evictable = 0;
-        for (auto& [kid, kp] : precom.keys)
-            for (const auto& [idx, ksk] : kp.rot_keys)
-                if (ksk.isResident() && !kp.pinned.contains(idx) && ksk.hasSnapshot())
-                    evictable += ksk.limbBytes();
-        // idle pool memory counts as free: the uploads reuse it
-        const size_t reserved = GPUreservedBytes(GPUid[0]);
-        const size_t live = reserved - std::min(GPUidleBytes(GPUid[0]), reserved);
-        const size_t fixed = live - std::min(evictable, live) + reserve;
-        room = budget > fixed ? budget - fixed : 0;
+cudaStream_t ContextData::copyStream() {
+    if (key_copy_stream == nullptr) {
+        cudaSetDevice(GPUid[0]);
+        cudaStreamCreateWithFlags(&key_copy_stream, cudaStreamNonBlocking);
     }
-    for (auto& [kid, kp] : precom.keys) {
-        if (!keyID.empty() && kid != keyID)
-            continue;
-        // keys that cannot leave: pinned, or no snapshot to come back from
-        auto stays = [&](int idx, const KeySwitchingKey& ksk) { return kp.pinned.contains(idx) || !ksk.hasSnapshot(); };
-        size_t bytes = 0;
-        for (const auto& [idx, ksk] : kp.rot_keys)
-            if (ksk.isResident() && stays(idx, ksk))
-                bytes += ksk.limbBytes();
-        // the longest prefix of the wanted order that fits the budget
-        std::vector<int> plan;
-        std::set<int> keep;
-        for (int idx : indexes) {
-            auto it = kp.rot_keys.find(idx);
-            if (it == kp.rot_keys.end() || keep.contains(idx))
-                continue;
-            if (!(it->second.isResident() && stays(idx, it->second))) {
-                if (bytes + it->second.limbBytes() > rotation_key_cache_bytes || it->second.limbBytes() > room)
-                    break;
-                bytes += it->second.limbBytes();
-                room -= room == SIZE_MAX ? 0 : it->second.limbBytes();
-            }
-            keep.insert(idx);
-            plan.push_back(idx);
-        }
-        // download in advance: everything resident the plan does not keep
-        for (auto& [idx, ksk] : kp.rot_keys)
-            if (ksk.isResident() && !keep.contains(idx) && !stays(idx, ksk))
-                kp.offloadKey(idx);
-        // upload in advance, on the copy stream, after one device sync so recycled VRAM is idle
-        bool synced = false;
-        for (int idx : plan) {
-            KeySwitchingKey& ksk = kp.rot_keys.at(idx);
-            if (ksk.isResident())
-                continue;
-            if (!synced) {
-                synchronizeContextDevices(*this);
-                if (key_copy_stream == nullptr && GPUid.size() == 1) {
-                    cudaSetDevice(GPUid[0]);
-                    cudaStreamCreateWithFlags(&key_copy_stream, cudaStreamNonBlocking);
-                }
-                synced = true;
-            }
-            ksk.prefetch(key_copy_stream);
-            kp.resident_bytes += ksk.limbBytes();
-            ++issued;
-        }
-        // the first-needed key ends most recent, so a miss evicts the far ones first
-        for (auto it = plan.rbegin(); it != plan.rend(); ++it)
-            if (kp.rot_keys.at(*it).isResident())
-                kp.touch(*it);
-    }
-    return issued;
+    return key_copy_stream;
 }
 
-std::vector<int> ContextData::TakeRotationKeyUses() {
-    std::vector<int> out;
-    for (auto& [kid, kp] : precom.keys) {
-        std::vector<int> part = kp.takeUses();
-        out.insert(out.end(), part.begin(), part.end());
+void ContextData::BeginMemoryStep(const std::string& kind) {
+    auto& sch = schedule;
+    if (!sch.kind.empty())
+        sch.steps[sch.kind] = std::move(sch.trace);
+    sch.trace.clear();
+    sch.kind = kind;
+    sch.cursor = 0;
+    sch.at.clear();
+    sch.groups.clear();
+    const auto it = sch.steps.find(kind);
+    sch.replay = it == sch.steps.end() || it->second.empty() ? nullptr : &it->second;
+    if (sch.replay == nullptr)
+        return;
+    for (uint32_t i = 0; i < sch.replay->size(); ++i)
+        sch.at[(*sch.replay)[i]].push_back(i);
+    for (auto& [key, precomp] : precom.boot)
+        precomp.forEachBlock([&](BootCacheBlock& block, std::vector<Plaintext>& pts) { sch.groups[bootItem(block)] = { &block, &pts }; });
+    prefetchAhead();
+}
+
+std::vector<double> ContextData::MemoryScheduleStats() const {
+    return { schedule.accesses, schedule.in_order, schedule.key_prefetches, schedule.group_prefetches, schedule.evictions, schedule.reclaimed };
+}
+
+void ContextData::scheduleAccess(const uint64_t item) {
+    auto& sch = schedule;
+    if (sch.kind.empty() || GPUid.size() != 1)
+        return;
+    sch.trace.push_back(item);
+    sch.accesses += 1;
+    // what the operation since the last access allocated on top of what it found: the prefetch leaves room for the most
+    const int dev = GPUid[0];
+    if (sch.base != 0)
+        sch.growth = std::max(sch.growth, GPUlivePeak(dev) - std::min(GPUlivePeak(dev), sch.base));
+    struct Rebase {
+        ContextData::MemorySchedule& sch;
+        int dev;
+        ~Rebase() {
+            sch.base = GPUliveBytes(dev);
+            GPUresetLivePeak(dev);
+        }
+    } rebase{ sch, dev };
+    if (sch.replay == nullptr)
+        return;
+    const auto& r = *sch.replay;
+    if (sch.cursor < r.size() && r[sch.cursor] == item) {
+        ++sch.cursor;
+        sch.in_order += 1;
+    } else if (const auto it = sch.at.find(item); it != sch.at.end()) {
+        // an access added or skipped since the last step: resync on this item's next use, when it is close
+        const auto p = std::lower_bound(it->second.begin(), it->second.end(), sch.cursor);
+        if (p != it->second.end() && *p < sch.cursor + 64)
+            sch.cursor = *p + 1;
     }
+    prefetchAhead();
+}
+
+size_t ContextData::nextUse(const uint64_t item) const {
+    const auto it = schedule.at.find(item);
+    if (it == schedule.at.end())
+        return SIZE_MAX;
+    const auto& pos = it->second;
+    const auto p = std::lower_bound(pos.begin(), pos.end(), schedule.cursor);
+    // past its last use in this step: its first in the next one
+    return p != pos.end() ? *p - schedule.cursor : schedule.replay->size() - schedule.cursor + pos.front();
+}
+
+std::vector<std::tuple<size_t, uint64_t, size_t>> ContextData::evictionCandidates() {
+    std::vector<std::tuple<size_t, uint64_t, size_t>> out;
+    // keys: not pinned, not fetched by the running operation (one still uploading frees after its upload)
+    for (auto& [kid, kp] : precom.keys)
+        for (auto& [idx, ksk] : kp.rot_keys)
+            if (ksk.isResident() && ksk.hasSnapshot() && !kp.pinned.contains(idx) && !kp.held.contains(idx) && idx != kp.last)
+                out.emplace_back(nextUse(static_cast<uint64_t>(idx)), static_cast<uint64_t>(idx), ksk.limbBytes());
+    // groups: not the newest (its stage may still be enqueuing); one still uploading frees after its upload (`done`)
+    for (auto& [key, precomp] : precom.boot)
+        precomp.forEachBlock([&](BootCacheBlock& block, std::vector<Plaintext>&) {
+            if (block.resident && block.hasSnapshot() && block.last_use != bootstrap_cache_clock)
+                out.emplace_back(nextUse(bootItem(block)), bootItem(block), block.bytes);
+        });
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
     return out;
+}
+
+size_t ContextData::evictItem(const uint64_t item) {
+    if (!isBootItem(item)) {
+        auto [kp, ksk] = findKey(precom, item);
+        if (ksk == nullptr || !ksk->isResident())
+            return 0;
+        const size_t bytes = ksk->limbBytes();
+        return kp->offloadKey(static_cast<int>(item)) ? bytes : 0;
+    }
+    for (auto& [key, precomp] : precom.boot) {
+        size_t freed = 0;
+        precomp.forEachBlock([&](BootCacheBlock& block, std::vector<Plaintext>& pts) {
+            if (bootItem(block) == item && block.resident) {
+                freed = block.bytes;
+                freeBootBlocks(*this, { { &block, &pts } });
+            }
+        });
+        if (freed != 0)
+            return freed;
+    }
+    return 0;
+}
+
+void ContextData::prefetchAhead() {
+    auto& sch = schedule;
+    if (sch.replay == nullptr || GPUid.size() != 1 || GPUbudget(GPUid[0]) == SIZE_MAX)
+        return;
+    const auto& r = *sch.replay;
+    const size_t n = r.size();
+    // room under the budget as the allocator counts it (what it holds from CUDA), plus idle chunks of 64 KiB and up, less what one
+    // operation has allocated at most, 1/16 of the budget at least; idle smaller chunks sit in slabs still partly in use
+    // shortcut: with FIDESLIB_SLAB_SIZE_MIB > 0 an idle large chunk serves its own size only, count per size if that matters
+    const int dev = GPUid[0];
+    const size_t budget = GPUbudget(dev);
+    const size_t usable = budget - std::min(budget, GPUreservedBytes(dev)) + GPUidleBytes(dev, 64 * 1024);
+    const size_t reserve = std::max(budget / 16, sch.growth);
+    size_t room = usable > reserve ? usable - reserve : 0;
+    std::vector<std::tuple<size_t, uint64_t, size_t>> victims;
+    bool listed = false;
+    size_t v = 0;
+    // the distinct keys and groups the next accesses need, up to a quarter of the budget (wrapping into the next step): the
+    // ones not resident start uploading, nearest first; the rest of VRAM caches what was used, for the allocator to evict first
+    const size_t window = budget / 4;
+    size_t window_bytes = 0;
+    std::unordered_set<uint64_t> seen;
+    // shortcut: 4096 accesses at most, so a long run of repeats does not make every access scan a whole step
+    for (size_t p = sch.cursor; p < sch.cursor + std::min<size_t>(n, 4096); ++p) {
+        const uint64_t item = r[p % n];
+        if (!seen.insert(item).second)
+            continue;
+        BootCacheBlock* block = nullptr;
+        std::vector<Plaintext>* pts = nullptr;
+        Precomputations::KeyPrecomputations* kp = nullptr;
+        KeySwitchingKey* ksk = nullptr;
+        bool resident = false;
+        size_t need = 0;
+        if (isBootItem(item)) {
+            const auto g = sch.groups.find(item);
+            if (g == sch.groups.end() || !g->second.first->hasSnapshot())
+                continue;
+            std::tie(block, pts) = g->second;
+            resident = block->resident;
+            need = block->bytes;
+        } else {
+            std::tie(kp, ksk) = findKey(precom, item);
+            if (ksk == nullptr || !ksk->hasSnapshot())
+                continue;
+            resident = ksk->isResident();
+            need = ksk->limbBytes();
+        }
+        if (window_bytes > 0 && window_bytes + need > window)
+            break;
+        window_bytes += need;
+        if (resident)
+            continue;
+        // make room from what is needed after this access (or never), farthest first
+        if (room < need && !listed) {
+            victims = evictionCandidates();
+            listed = true;
+        }
+        while (room < need && v < victims.size() && std::get<0>(victims[v]) > p - sch.cursor) {
+            room += evictItem(std::get<1>(victims[v++]));
+            sch.evictions += 1;
+        }
+        if (room < need)
+            break;
+        room -= need;
+        if (ksk != nullptr) {
+            ksk->prefetch(copyStream());
+            kp->resident_bytes += need;
+            kp->touch(static_cast<int>(item));
+            sch.key_prefetches += 1;
+            continue;
+        }
+        // what AcquireBootBlock uploads, on the copy stream; the readers wait for `done` when they acquire the group
+        for (size_t i = 0; i < pts->size(); ++i) {
+            const BootSnapshot::Entry& e = block->snapshot.entry(i);
+            CKKS::SetCurrentContext((*pts)[i].cc_);
+            (*pts)[i].c0.loadConstant(block->snapshot.rows(i), static_cast<size_t>(2 * e.slots), e.moduli, e.slots, true, copyStream());
+            (*pts)[i].NoiseFactor = e.noise;
+            (*pts)[i].NoiseLevel = e.noise_level;
+            (*pts)[i].slots = e.slots;
+        }
+        if (block->done == nullptr)
+            cudaEventCreateWithFlags(&block->done, cudaEventDisableTiming);
+        cudaEventRecord(block->done, copyStream());
+        block->resident = true;
+        block->pending = true;
+        bootstrap_cache_loaded_bytes += block->bytes;
+        sch.group_prefetches += 1;
+    }
 }
 
 std::vector<double> ContextData::CiphertextTransferStats() const {
@@ -1273,7 +1425,9 @@ KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID) {
         throw std::runtime_error("Rotation index " + std::to_string(index) + " not found");
     }
 
-    return precom.keys.at(keyID).ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
+    KeySwitchingKey& ksk = precom.keys.at(keyID).ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
+    scheduleAccess(static_cast<uint64_t>(index));
+    return ksk;
 }
 
 KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID, int slots, int& actual_index) {
@@ -1305,7 +1459,9 @@ KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID, in
     }
 
     actual_index = index;
-    return precom.keys.at(keyID).ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
+    KeySwitchingKey& ksk = precom.keys.at(keyID).ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
+    scheduleAccess(static_cast<uint64_t>(index));
+    return ksk;
 }
 
 void ContextData::AddRotationKey(int index, KeySwitchingKey&& ksk) {

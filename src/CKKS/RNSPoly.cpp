@@ -1040,7 +1040,8 @@ void RNSPoly::loadConstant(const std::vector<std::vector<uint64_t>>& data, const
     loadConstant(rows, 2 * slots, moduli, slots, true);
 }
 
-void RNSPoly::loadConstant(const std::vector<const uint64_t*>& data, const size_t n, const std::vector<uint64_t>& moduli, int slots, bool compress) {
+void RNSPoly::loadConstant(const std::vector<const uint64_t*>& data, const size_t n, const std::vector<uint64_t>& moduli, int slots, bool compress,
+                           cudaStream_t copy) {
     if (slots == -1)
         slots = cc.N / 2;
     if (!compress || n != static_cast<size_t>(2 * slots) || data.size() != moduli.size())
@@ -1057,22 +1058,26 @@ void RNSPoly::loadConstant(const std::vector<const uint64_t*>& data, const size_
         dropToLevel(limbsize - 1);
     }
     assert(level == limbsize - 1);
-    for (int i = 0; i < limbsize; ++i) {
-        assert(moduli[i] == cc.prime.at(i).p);
-        cudaSetDevice(GPU[cc.limbGPUid[i].x].device);
-        SWITCH(GPU[cc.limbGPUid[i].x].limb[cc.limbGPUid[i].y], load_convert(data[i], n));
-    }
-
+    // every limb is allocated before the first copy, so a copy stream waits on the pool once
     if ((int)data.size() > limbsize) {
         generatePartialSpecialLimbs(slots);
         this->SetModUp(true);
+    }
+    if (copy != nullptr) {
+        assert(GPU.size() == 1);
+        GPUorderAfterPool(GPU[0].device, copy);
+    }
+    for (int i = 0; i < limbsize; ++i) {
+        assert(moduli[i] == cc.prime.at(i).p);
+        cudaSetDevice(GPU[cc.limbGPUid[i].x].device);
+        SWITCH(GPU[cc.limbGPUid[i].x].limb[cc.limbGPUid[i].y], load_convert(data[i], n, copy));
     }
     for (size_t i = limbsize; i < data.size(); ++i) {
         for (size_t j = 0; j < GPU.size(); ++j) {
             for (size_t k = 0; k < cc.splitSpecialMeta.at(j).size(); ++k) {
                 if (cc.specialPrime.at(cc.splitSpecialMeta.at(j).at(k).id - cc.L - 1).p == moduli[i]) {
                     cudaSetDevice(GPU[j].device);
-                    SWITCH(GPU[j].SPECIALlimb[k], load_convert(data[i], n));
+                    SWITCH(GPU[j].SPECIALlimb[k], load_convert(data[i], n, copy));
                 }
             }
         }

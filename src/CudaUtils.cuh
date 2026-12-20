@@ -196,8 +196,20 @@ void GPUremoveReclaimer(int device, int id);
 bool GPUmakeRoom(int device, size_t bytes);
 /// Hand idle slabs back to CUDA (stream-ordered, no host sync); returns their bytes.
 size_t GPUreleaseIdle(int device);
-/// Bytes waiting in FIDESlib's free lists: held from CUDA (part of GPUreservedBytes) but free to reuse.
-size_t GPUidleBytes(int device);
+/// Bytes waiting in FIDESlib's free lists, in chunks of `min_chunk` bytes and up: held from CUDA (part of GPUreservedBytes)
+/// but free to reuse.
+size_t GPUidleBytes(int device, size_t min_chunk = 0);
+/// Bytes handed out and not freed yet (GPUreservedBytes less GPUidleBytes), and their peak since GPUresetLivePeak().
+size_t GPUliveBytes(int device);
+size_t GPUlivePeak(int device);
+void GPUresetLivePeak(int device);
+/// A GPU-side barrier instead of a device drain: memory freed after this call is handed out again only once every operation
+/// enqueued so far on the device's blocking streams has finished. For data read on streams other than the one it is freed on.
+void GPUfence(int device);
+/// Order `stream` after the pool's handoffs so far, for copies into fresh allocations on a stream the allocations did not name.
+void GPUorderAfterPool(int device, cudaStream_t stream);
+/// Memory freed after this call is handed out again only after `event`, for data a stream the frees do not name may still write.
+void GPUpoolWait(int device, cudaEvent_t event);
 /// @}
 
 /// @brief A host-side table of `rows` x `n` 64-bit words in one buffer, page-locked when the

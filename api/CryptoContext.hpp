@@ -121,13 +121,13 @@ template <> class CryptoContextImpl<DCRTPoly> {
     bool IsRotationKeyResident(int index) const;
     /// @brief VRAM bytes currently spent on resident rotation keys.
     size_t GetRotationKeyCacheResidentBytes() const;
-    /// @brief Upload and download rotation keys ahead of use: `indexes` (as TakeRotationKeyUses() returns them) is the order the next
-    /// operations want them in; the prefix that fits the budget stays or starts uploading on a copy stream, every other resident key
-    /// goes back to host RAM. A key's first use waits for its own upload only. Synchronizes the device first. Returns the uploads started.
-    /// Under a VRAM budget the prefix also leaves `reserve` bytes free, for what the next operations allocate.
-    size_t PrefetchRotationKeys(const std::vector<int>& indexes, size_t reserve = 0);
-    /// @brief The rotation keys operations asked for since the last call, in first-use order.
-    std::vector<int> TakeRotationKeyUses();
+    /// @brief A step of `kind` ("train", "eval", ...) starts. Under a VRAM budget on one GPU, the rotation keys and bootstrap groups
+    /// the last step of that kind asked for are replayed per operation: the next ones upload on a copy stream as soon as they fit,
+    /// making room from those needed later, and eviction takes the one needed last. A kind's first step loads on demand.
+    void BeginMemoryStep(const std::string& kind);
+    /// @brief {key and group accesses, of them where the replay expected them, keys prefetched, groups prefetched, evictions for a
+    /// prefetch, evictions for the allocator during a replay}, cumulative.
+    std::vector<double> GetMemoryScheduleStats() const;
     /// @brief {synchronous key loads, their seconds, prefetched uploads, seconds spent waiting on them, bytes loaded synchronously}, cumulative.
     std::vector<double> GetRotationKeyLoadStats() const;
     /// @brief {ciphertext offloads to host RAM, their seconds, reloads, their seconds, bytes offloaded}, cumulative.

@@ -678,7 +678,8 @@ void CryptoContextImpl<DCRTPoly>::LoadContext(const PublicKey<DCRTPoly>& publicK
     switch (this->keyDist) {
     case fideslib::UNIFORM_TERNARY: bootConfig = FIDESlib::UNIFORM; break;
     case fideslib::SPARSE_TERNARY: bootConfig = FIDESlib::SPARSE; break;
-    case fideslib::SPARSE_ENCAPSULATED: bootConfig = FIDESlib::ENCAPS; break;
+    case fideslib::SPARSE_ENCAPSULATED:
+    case fideslib::HYBRID_TERNARY: bootConfig = FIDESlib::ENCAPS; break;
     default: bootConfig = FIDESlib::UNIFORM; break;
     }
 
@@ -1153,7 +1154,7 @@ void CryptoContextImpl<DCRTPoly>::EvalBootstrapSetup(const std::vector<uint32_t>
     std::vector<double> coeffchebyshev;
     int doubleAngleIts = 3;
 
-    if (this->keyDist == fideslib::SPARSE_ENCAPSULATED) {
+    if (fideslib::IsSparseEncapsulated(this->keyDist)) {
         coeffchebyshev = lbcrypto::FHECKKSRNS::g_coefficientsSparseEncapsulated;
         doubleAngleIts = lbcrypto::FHECKKSRNS::R_SPARSE;
     } else if (this->keyDist == fideslib::SPARSE_TERNARY) {
@@ -1214,7 +1215,7 @@ void CryptoContextImpl<DCRTPoly>::EvalBootstrapKeyGen(const PrivateKey<DCRTPoly>
     for (const auto mode : bootstrap_mode.at(slots)) {
         InstallBootstrapPrecomputation(slots, mode);
         context->EvalBootstrapKeyGen(skImpl, slots);
-        FIDESlib::CKKS::GenBootstrapKeys(skImpl, slots, this->keyDist == fideslib::SPARSE_ENCAPSULATED);
+        FIDESlib::CKKS::GenBootstrapKeys(skImpl, slots, fideslib::IsSparseEncapsulated(this->keyDist));
         this->bootstrap_keyed.insert({ slots, mode });
     }
     if (std::find(this->slots_bootstrap.begin(), this->slots_bootstrap.end(), slots) == this->slots_bootstrap.end())

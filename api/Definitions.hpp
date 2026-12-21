@@ -73,7 +73,14 @@ enum SecretKeyDist {
     UNIFORM_TERNARY = 1,
     SPARSE_TERNARY = 2,
     SPARSE_ENCAPSULATED = 3,
+    /// Uniform ternary secret; bootstrapping's modulus raise goes through SPARSE_ENCAPSULATED's sparse secret encapsulation.
+    HYBRID_TERNARY = 4,
 };
+
+/// @brief Whether @p dist bootstraps through sparse secret encapsulation (SPARSE_ENCAPSULATED or HYBRID_TERNARY).
+inline bool IsSparseEncapsulated(const SecretKeyDist dist) {
+    return dist == SPARSE_ENCAPSULATED || dist == HYBRID_TERNARY;
+}
 
 /// @brief The CKKS slot data type: real or complex, mirroring OpenFHE's `CKKSDataType`.
 ///

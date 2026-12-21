@@ -6,6 +6,18 @@ work it accumulated since the previous release, **FIDESlib 2.1.3**. It closes
 issues #11, #15, #29, #32, #33 and #42, and supersedes pull requests #18, #45
 and #46.
 
+## Fork: HYBRID_TERNARY secret key distribution (unreleased)
+
+- **New `SecretKeyDist::HYBRID_TERNARY`**, backported from OpenFHE v1.6.2 (openfhe-development
+  commit 8b0e4c6): a uniform ternary secret, with bootstrapping's modulus raise done under the sparse
+  secret encapsulation of `SPARSE_ENCAPSULATED`. It keeps uniform ternary security (and its larger
+  modulus budget) while bootstrapping with the encapsulated overflow bound, approximation and depth.
+- Both OpenFHE patches in `deps/` carry the backport on top of v1.6.1; the FIDESlib reference
+  changes they already held are unchanged, and `modevallevels` still sets the EvalMod depth.
+- The GPU pipeline needs no new code: `HYBRID_TERNARY` takes the `ENCAPS` bootstrap configuration
+  and OpenFHE's sparse switching keys, as `SPARSE_ENCAPSULATED` does (`IsSparseEncapsulated`).
+- New `EvalBootstrapHybridTernaryDense` compat test (CPU vs GPU, bit-exact).
+
 ## Fork: device ciphertext copies without host waits (unreleased)
 
 - **`CopyDeviceCiphertext` no longer blocks the host.** Every api `EvalXxx` and `Clone()` copies

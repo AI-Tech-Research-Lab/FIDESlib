@@ -438,7 +438,8 @@ FIDESlib::CKKS::RawParams FIDESlib::CKKS::GetRawParams(lbcrypto::CryptoContext<l
             // (sparse-)encapsulated coefficients interpolate the K_SPARSE_ENCAPSULATED convention,
             // so the runtime k re-normalizes dist -> encapsulated: K_SPARSE_ENCAPSULATED for a
             // UNIFORM key, K_SPARSE_ENCAPSULATED/K_SPARSE for a SPARSE_TERNARY key and 1 for a
-            // SPARSE_ENCAPSULATED key (table and folded matrix agree). bootK is keyed off the
+            // SPARSE_ENCAPSULATED or HYBRID_TERNARY key (table and folded matrix agree: the modulus raise of
+            // both runs under the sparse secret of the encapsulation). bootK is keyed off the
             // ACTUAL secret-key distribution — never a hardcoded constant.
             result.bootK = keyDist == lbcrypto::SPARSE_TERNARY ? static_cast<double>(lbcrypto::FHECKKSRNS::K_SPARSE_ENCAPSULATED) / lbcrypto::FHECKKSRNS::K_SPARSE :
                 keyDist == lbcrypto::UNIFORM_TERNARY ? static_cast<double>(lbcrypto::FHECKKSRNS::K_SPARSE_ENCAPSULATED) :
@@ -1131,7 +1132,7 @@ void FIDESlib::CKKS::AddBootstrapPrecomputation(const lbcrypto::PublicKey<lbcryp
         if (result.isFEFunc) {
             const auto feParams = std::dynamic_pointer_cast<lbcrypto::CryptoParametersCKKSRNS>(cc->GetCryptoParameters());
             const auto skd = feParams->GetSecretKeyDist();
-            const bool smallSparseKey = (skd == lbcrypto::SPARSE_ENCAPSULATED) && (feParams->GetSparseKSHammingWeight() == 32);
+            const bool smallSparseKey = lbcrypto::IsSparseEncapsulated(skd) && (feParams->GetSparseKSHammingWeight() == 32);
             if (skd == lbcrypto::UNIFORM_TERNARY) {
                 result.feExpCoefficients = lbcrypto::FHECKKSRNS::coeff_exp_696_double_27;
                 result.feDoubleAngleIts = lbcrypto::FHECKKSRNS::R_func_696_double_27;

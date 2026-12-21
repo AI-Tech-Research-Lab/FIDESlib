@@ -872,6 +872,7 @@ TEST(FeFuncBootstrap, SetupValidation) {
     EXPECT_EQ(fideslib::FHECKKSRNS::GetFEFBTDepth({ 3, 2 }, *kSigmoid.coeffs, UNIFORM_TERNARY), 26u);
     EXPECT_EQ(fideslib::FHECKKSRNS::GetFEFBTDepth({ 3, 2 }, *kSigmoid.coeffs, SPARSE_TERNARY), 21u);
     EXPECT_EQ(fideslib::FHECKKSRNS::GetFEFBTDepth({ 3, 2 }, *kSigmoid.coeffs, SPARSE_ENCAPSULATED), 21u);
+    EXPECT_EQ(fideslib::FHECKKSRNS::GetFEFBTDepth({ 3, 2 }, *kSigmoid.coeffs, HYBRID_TERNARY), 21u);
 }
 
 // Case 13: coefficient and power-handle errors, on both backends, and the input ciphertext stays

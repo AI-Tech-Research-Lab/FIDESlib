@@ -1705,17 +1705,17 @@ TEST(OpenFHECompatTests, EvalBootstrapDenseMultiLevel) {
     ASSERT_EQ_CIPHERTEXT(cBoot1, cBoot2);
 }
 
-// SPARSE_ENCAPSULATED × fully packed, level budget {3,3}: the CPU reference (OpenFHE's own
+// Sparse-encapsulated distribution × fully packed, level budget {3,3}: the CPU reference (OpenFHE's own
 // sparse-switch keys at 2N-2/2N-4) and the GPU pipeline (FIDESlib's disjoint keys at 2N-6/2N-8)
 // must agree both at value level and bit-exactly.
-TEST(OpenFHECompatTests, EvalBootstrapSparseEncapsDense) {
+static void EvalBootstrapEncapsDense(const SecretKeyDist dist) {
     uint32_t multDepth = 25;
     uint32_t scaleModSize = 50;
     uint32_t ringDim = 1 << 12;
     uint32_t numSlots = ringDim / 2; // fully packed
 
     CCParams<CryptoContextCKKSRNS> parameters;
-    parameters.SetSecretKeyDist(SPARSE_ENCAPSULATED);
+    parameters.SetSecretKeyDist(dist);
     parameters.SetScalingTechnique(FLEXIBLEAUTO);
     parameters.SetMultiplicativeDepth(multDepth);
     parameters.SetScalingModSize(scaleModSize);
@@ -1767,6 +1767,15 @@ TEST(OpenFHECompatTests, EvalBootstrapSparseEncapsDense) {
     // Bit-exact (O6c resolved): the dual-context GPU pipeline matches the in-context stock
     // reference limb-for-limb; the value check is kept as a second guard.
     ASSERT_ERROR_OK(r1, r2);
+}
+
+TEST(OpenFHECompatTests, EvalBootstrapSparseEncapsDense) {
+    EvalBootstrapEncapsDense(SPARSE_ENCAPSULATED);
+}
+
+// HYBRID_TERNARY: uniform ternary main secret, same sparse encapsulation around the modulus raise.
+TEST(OpenFHECompatTests, EvalBootstrapHybridTernaryDense) {
+    EvalBootstrapEncapsDense(HYBRID_TERNARY);
 }
 
 // SPARSE_ENCAPSULATED × LT {1,1}: the low-budget sibling of EvalBootstrapSparseEncapsDense,

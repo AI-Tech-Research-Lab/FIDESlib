@@ -72,6 +72,8 @@ void CCParams<CryptoContextCKKSRNS>::SetSecretKeyDist(SecretKeyDist dist) {
         params.SetSecretKeyDist(lbcrypto::UNIFORM_TERNARY);
     } else if (dist == SecretKeyDist::SPARSE_ENCAPSULATED) {
         params.SetSecretKeyDist(lbcrypto::SPARSE_ENCAPSULATED);
+    } else if (dist == SecretKeyDist::HYBRID_TERNARY) {
+        params.SetSecretKeyDist(lbcrypto::HYBRID_TERNARY);
     } else {
         params.SetSecretKeyDist(lbcrypto::GAUSSIAN);
     }

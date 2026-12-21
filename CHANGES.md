@@ -6,6 +6,23 @@ work it accumulated since the previous release, **FIDESlib 2.1.3**. It closes
 issues #11, #15, #29, #32, #33 and #42, and supersedes pull requests #18, #45
 and #46.
 
+## Fork: OpenFHE v1.6.2 security levels, complex FE bootstrapping, one level saved (unreleased)
+
+- **New security levels** `HEORG24_128`, `HEORG24_192`, `HEORG24_256` and `HE_SPARSE_H192_128`
+  (OpenFHE 247c691), appended to `SecurityLevel` with OpenFHE's values.
+- **Complex FE functional bootstrapping** (OpenFHE c4355ef): with `CKKSDataType::COMPLEX`,
+  `EvalFEFuncBootstrap` and the shared-powers precomputation evaluate the function on the real
+  and the imaginary parts; the GPU runs the second channel bit-exact with the CPU reference.
+- **StC-first and FE bootstrapping save a level** (OpenFHE ae8c8b7): SlotsToCoeffs ends on the
+  towers the modulus raise starts from, with the correction and the raised scaling factor folded
+  into its matrices, so the input needs `levelBudget[1]` levels instead of `levelBudget[1] + 1`.
+  An input whose scaling factor differs from its level's now throws. The default correction
+  factor follows OpenFHE's new noise-floor estimate for every bootstrap, and two-iteration
+  StC-first lowers a defaulted factor as OpenFHE does (`GetStCFirstAutoIteration`, a FIDESlib
+  accessor in the reference patch, hands the lowering to the GPU).
+- Both OpenFHE patches in `deps/` carry the three backports on top of v1.6.1.
+- New `ComplexSharedPrecomputation` FE test (CPU vs GPU, bit-exact).
+
 ## Fork: HYBRID_TERNARY secret key distribution (unreleased)
 
 - **New `SecretKeyDist::HYBRID_TERNARY`**, backported from OpenFHE v1.6.2 (openfhe-development

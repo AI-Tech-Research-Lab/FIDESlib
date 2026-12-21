@@ -8,6 +8,7 @@
 #include "CKKS/Ciphertext.cuh"
 #include "CKKS/forwardDefs.cuh"
 #include <cinttypes>
+#include <memory>
 #include <vector>
 
 namespace FIDESlib::CKKS {
@@ -30,6 +31,7 @@ struct SeriesPowers {
     Ciphertext power2km1;             // x^{k(2^m - 1)}          (PS only)
     uint32_t k = 0;
     uint32_t m = 0;
+    std::shared_ptr<SeriesPowers> im; // CKKSDataType COMPLEX FE: the imaginary channel's powers (seriesPowers::powersIm)
 
     explicit SeriesPowers(const Context& cc) : cc_(cc), power2km1(cc) {}
 };

@@ -397,7 +397,7 @@ TEST(OpenFHECompatTests, EvalBootstrapIterativeFixedAuto) {
 // Decode-first (StC-first) bootstrap under FLEXIBLEAUTO: `EvalBootstrapSetup` runs
 // with BTSlotsEncoding so both the CPU reference and the GPU pipeline dispatch to
 // the decode-first flavor. The input is encoded at the depletion target level
-// (L0 - (lvlbDec + 2 + ext)), where SlotsToCoeffs runs first.
+// (L0 - (lvlbDec + 1)), where SlotsToCoeffs runs first.
 TEST(OpenFHECompatTests, EvalBootstrapStCFirst) {
     uint32_t multDepth = 25;
     uint32_t scaleModSize = 50;
@@ -433,9 +433,9 @@ TEST(OpenFHECompatTests, EvalBootstrapStCFirst) {
 
     std::vector<double> x = { 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0 };
 
-    // Encode at the StC-first depletion target: L0 - (lvlbDec + 2 + ext).
+    // Encode at the StC-first depletion target: L0 - (lvlbDec + 1).
     Plaintext ptxt =
-        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 2), nullptr, numSlots);
+        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 1), nullptr, numSlots);
 
     auto ctxt = cc->Encrypt(keys.publicKey, ptxt);
 
@@ -503,7 +503,7 @@ TEST(OpenFHECompatTests, EvalBootstrapStCFirstAboveTarget) {
 
     // One level above the StC-first depletion target: the deplete must drop a tower with the
     // scf1/scf2/scf correction mult (OpenFHE L1461-1473).
-    const uint32_t targetLevel = (multDepth + 1) - (levelBudget[1] + 2);
+    const uint32_t targetLevel = (multDepth + 1) - (levelBudget[1] + 1);
     Plaintext ptxt = cc->MakeCKKSPackedPlaintext(x, 1, targetLevel - 1, nullptr, numSlots);
 
     auto ctxt = cc->Encrypt(keys.publicKey, ptxt);
@@ -567,7 +567,7 @@ TEST(OpenFHECompatTests, EvalBootstrapStCFirstDirect) {
     std::vector<double> x = { 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0 };
 
     Plaintext ptxt =
-        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 2), nullptr, numSlots);
+        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 1), nullptr, numSlots);
 
     auto ctxt = cc->Encrypt(keys.publicKey, ptxt);
 
@@ -631,7 +631,7 @@ TEST(OpenFHECompatTests, EvalBootstrapStCFirstIterative) {
     std::vector<double> x = { 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0 };
 
     Plaintext ptxt =
-        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 2), nullptr, numSlots);
+        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 1), nullptr, numSlots);
 
     auto ctxt = cc->Encrypt(keys.publicKey, ptxt);
 
@@ -694,7 +694,7 @@ TEST(OpenFHECompatTests, EvalBootstrapStCFirstFixedAuto) {
     std::vector<double> x = { 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0 };
 
     Plaintext ptxt =
-        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 2), nullptr, numSlots);
+        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 1), nullptr, numSlots);
 
     auto ctxt = cc->Encrypt(keys.publicKey, ptxt);
 
@@ -759,7 +759,7 @@ TEST(OpenFHECompatTests, EvalBootstrapStCFirstIterativeFixedManual) {
     std::vector<double> x = { 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0 };
 
     Plaintext ptxt =
-        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 2), nullptr, numSlots);
+        cc->MakeCKKSPackedPlaintext(x, 1, (multDepth + 1) - (levelBudget[1] + 1), nullptr, numSlots);
 
     auto ctxt = cc->Encrypt(keys.publicKey, ptxt);
 

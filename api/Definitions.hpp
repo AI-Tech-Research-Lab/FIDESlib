@@ -102,6 +102,10 @@ enum SecurityLevel {
     HEStd_192_quantum,
     HEStd_256_quantum,
     HEStd_NotSet,
+    HEORG24_128,        ///< 128-bit classical/quantum security (Security Guidelines for Implementing HE 2024, Table 5.2)
+    HEORG24_192,        ///< 192-bit classical/quantum security (Security Guidelines 2024, Table 5.2)
+    HEORG24_256,        ///< 256-bit classical/quantum security (Security Guidelines 2024, Table 5.2)
+    HE_SPARSE_H192_128, ///< 128-bit classical security for sparse ternary secrets of Hamming weight 192
 };
 
 /// @brief The bootstrapping mode a slot's precomputation was set up for.

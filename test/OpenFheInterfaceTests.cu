@@ -2507,7 +2507,8 @@ TEST_P(OpenFHEBootstrapTest, ApproxModEval) {
     std::cout << "Input x1: " << ptxt1 << std::endl;
     lbcrypto::Plaintext result;
     std::cout << "Setup Bootstrap" << std::endl;
-    cc->EvalBootstrapSetup({ 5, 5 }, { 0, 0 }, slots, 0, true);
+    // only EvalMod is tested; {5, 4} is the largest budget the depth-23 chain holds (CheckBootstrapChainLength)
+    cc->EvalBootstrapSetup({ 5, 4 }, { 0, 0 }, slots, 0, true);
 
     std::cout << "Generate keys" << std::endl;
     cc->EvalBootstrapKeyGen(keys.secretKey, slots);
@@ -3624,10 +3625,8 @@ TEST_P(OpenFHEBootstrapTest, OpenFHEBootstrapStCFirst) {
     std::vector<double> x2 = { 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0 };
 
     FIDESlib::CKKS::RawParams raw_param = FIDESlib::CKKS::GetRawParams(cc);
-    // Encode at the depletion target of the decode-first pipeline:
-    // L0 - (lvlbDec + 2 + ext) = (raw_param.L + 1) - (2 + 2 + ext).
-    const auto st = std::dynamic_pointer_cast<lbcrypto::CryptoParametersCKKSRNS>(cc->GetCryptoParameters())->GetScalingTechnique();
-    const uint32_t expectedLevel = raw_param.L - 3 - (st == lbcrypto::ScalingTechnique::FLEXIBLEAUTOEXT);
+    // Encode at the depletion target of the decode-first pipeline: L0 - (lvlbDec + 1) = (raw_param.L + 1) - (2 + 1).
+    const uint32_t expectedLevel = raw_param.L - 2;
 
     // Encoding as plaintexts
     lbcrypto::Plaintext ptxt1 = cc->MakeCKKSPackedPlaintext(x1, 1, expectedLevel, nullptr, slots);

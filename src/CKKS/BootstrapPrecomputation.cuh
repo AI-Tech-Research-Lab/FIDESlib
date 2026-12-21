@@ -110,6 +110,16 @@ class BootstrapPrecomputation {
     std::vector<LTstep> CtS;
     int accumulate_bStep = 4;
     uint32_t correctionFactor;
+    /// StC-first: the 2^-correction folded into the SlotsToCoeffs matrices (CKKSBootstrapPrecom::m_foldedCorrection).
+    uint32_t foldedCorrection{ 0 };
+    /// FHECKKSRNS::m_correctionFactorExplicit: the factor was passed to the setup, not defaulted.
+    bool correctionExplicit{ false };
+    /// StC-first, defaulted factor: the two-iteration lowering of EvalBootstrapStCFirst (FHECKKSRNS::GetStCFirstAutoIteration);
+    /// autoCorrection == uint32_t(-1) when nothing is lowered.
+    uint32_t autoCorrection{ static_cast<uint32_t>(-1) };
+    uint32_t autoPrecisionCap{ 0 };
+    bool autoPrecisionAdaptive{ false };
+    int32_t autoPrecisionOffset{ 0 };
     bool sparse_encaps{ false };
     bool btsfirstboot{ false };
     /// CKKSDataType == COMPLEX for this precomputation. The reference's evaluators branch on the

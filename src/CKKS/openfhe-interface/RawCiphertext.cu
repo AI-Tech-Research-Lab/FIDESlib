@@ -1119,11 +1119,22 @@ void FIDESlib::CKKS::AddBootstrapPrecomputation(const lbcrypto::PublicKey<lbcryp
 
         // StC-first (decode-first) bootstrap: record the OpenFHE setup flag and the
         // decode level budget needed to replicate the EvalBootstrapStCFirst depletion
-        // (expectedLevel = L0 - (lvlbDec + 2 + (FLEXIBLEAUTOEXT ? 1 : 0))).
-        auto precom = std::dynamic_pointer_cast<lbcrypto::FHECKKSRNS>(cc->GetScheme()->m_FHE)->m_bootPrecomMap.find(slots)->second;
+        // (expectedLevel = L0 - (lvlbDec + 1)), and the correction folded into SlotsToCoeffs.
+        const auto fhe = std::dynamic_pointer_cast<lbcrypto::FHECKKSRNS>(cc->GetScheme()->m_FHE);
+        auto precom = fhe->m_bootPrecomMap.find(slots)->second;
         result.btsfirstboot = precom->BTSlotsEncoding;
         result.lvlbDec = static_cast<int>(precom->m_paramsDec.lvlb);
         result.lvlbEnc = static_cast<int>(precom->m_paramsEnc.lvlb);
+        result.foldedCorrection = precom->m_foldedCorrection;
+        result.correctionExplicit = fhe->m_correctionFactorExplicit;
+        if (precom->BTSlotsEncoding && precom->m_variant != lbcrypto::CKKSBootstrapPrecom::FEFBT) {
+            const auto autoIteration = fhe->GetStCFirstAutoIteration(
+                std::dynamic_pointer_cast<lbcrypto::CryptoParametersCKKSRNS>(cc->GetCryptoParameters()), cc->GetRingDimension(), slots);
+            result.autoCorrection = autoIteration.correction;
+            result.autoPrecisionCap = autoIteration.precisionCap;
+            result.autoPrecisionAdaptive = autoIteration.adaptive;
+            result.autoPrecisionOffset = autoIteration.precisionOffset;
+        }
 
         // FE functional bootstrapping (EvalFEFuncBootstrapSetup): record the variant and the
         // complex-exponential table + double-angle count FHECKKSRNS::EvalFEFuncBootstrapExp

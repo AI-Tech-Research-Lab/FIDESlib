@@ -385,11 +385,12 @@ namespace FIDESlib::CKKS {
 // post-bootstrap tower drop: the mod-raise-first flavor passes
 // ModReduceInternalInPlace(ct, compositeDegree) (one tower), the decode-first one
 // ModReduceInternalInPlace(ct, compositeDegree * (noiseDeg - 1)).
+template <typename Single>
 static void BootstrapIterativeImpl(Ciphertext& ctxt,
     const int slots,
     const bool prescaled,
     const uint32_t precision,
-    void (*single)(Ciphertext&, int, bool),
+    Single single,
     bool noiseAwareModReduce) {
     ContextData& cc = ctxt.cc;
     const Context& cc_ = ctxt.cc_;
@@ -458,15 +459,16 @@ static void BootstrapIterativeImpl(Ciphertext& ctxt,
     ctxt.multScalarNoPrecheck(1.0 / static_cast<double>(powerOfTwoModulus), false);
 }
 
-// OpenFHE FHECKKSRNS::EvalBootstrapStCFirst, lines 1434-1479: bring the input
-// down to the level where the decode-first SlotsToCoeffs precomputation lives
-// (OpenFHE expectedLevel = L0 - (lvlbDec + 2 + (FLEXIBLEAUTOEXT ? 1 : 0)), which
-// is lvlbDec + 1 + ext in FIDESlib level space), or throw when the input is
-// already deeper than that. `who` names the operation in that error.
+// The relative tolerance of FHECKKSRNS::STC_FIRST_SCALING_FACTOR_TOLERANCE.
+constexpr double STC_FIRST_SCALING_FACTOR_TOLERANCE = 1e-9;
+
+// OpenFHE FHECKKSRNS::EvalBootstrapStCFirst: bring the input down to the level where the
+// decode-first SlotsToCoeffs precomputation lives (OpenFHE expectedLevel = L0 - (lvlbDec + 1),
+// which is lvlbDec in FIDESlib level space), or throw when the input is already deeper than
+// that. `who` names the operation in that error.
 static void DepleteForStCFirst(Ciphertext& ctxt, const int slots, const char* who) {
     ContextData& cc = ctxt.cc;
-    const int expectedLevel = cc.GetBootPrecomputation(slots).lvlbDec + 1 +
-        (cc.rescaleTechnique == CKKS::FLEXIBLEAUTOEXT ? 1 : 0);
+    const int expectedLevel = cc.GetBootPrecomputation(slots).lvlbDec;
 
     if (ctxt.getLevel() < expectedLevel + ctxt.NoiseLevel - 1) {
         throw std::runtime_error(std::string("Not enough levels to perform ") + who + ".");
@@ -517,21 +519,48 @@ static void DepleteForStCFirst(Ciphertext& ctxt, const int slots, const char* wh
             ctxt.rescaleInternal();
         }
     }
+    // CheckStCFirstInputScalingFactor: the SlotsToCoeffs matrices assume the scaling factor of the level
+    if (std::abs(ctxt.NoiseFactor / cc.param.ScalingFactorReal[ctxt.getLevel()] - 1.0) > STC_FIRST_SCALING_FACTOR_TOLERANCE)
+        throw std::runtime_error("The scaling factor of the input to bootstrapping differs from the scaling factor of its level; "
+                                 "provide an input with at least one more level.");
+}
+
+// FHECKKSRNS::RescaleStCFirstOutputInPlace, then the correction lowering of EvalBootstrapStCFirst: the last
+// rescale of SlotsToCoeffs lands on the raising tower with 2^-folded and, for FLEXIBLE*, the scaling factor
+// of the raised level folded into the matrices; a correction below the folded one is restored as an integer.
+static void RescaleStCFirstOutput(Ciphertext& ctxt, const uint32_t correction, const uint32_t folded) {
+    ContextData& cc = ctxt.cc;
+    if (cc.rescaleTechnique == CKKS::FIXEDMANUAL || cc.rescaleTechnique == CKKS::FIXEDAUTO) {
+        for (int d = 1; d < ctxt.NoiseLevel; ++d)
+            ctxt.rescaleInternal();
+    } else {
+        const double sf = cc.param.ScalingFactorReal[1];
+        if (ctxt.NoiseLevel != 2 || std::abs(ctxt.NoiseFactor / (sf * sf) - 1.0) > STC_FIRST_SCALING_FACTOR_TOLERANCE)
+            throw std::runtime_error("Unexpected scaling factor of the SlotsToCoeffs output in bootstrapping.");
+        ctxt.rescaleInternal();
+        ctxt.NoiseFactor = cc.param.ScalingFactorReal[cc.L - (cc.rescaleTechnique == CKKS::FLEXIBLEAUTOEXT)];
+    }
+    if (correction > folded)
+        throw std::invalid_argument("The correction factor of StC-first bootstrapping was raised after EvalBootstrapSetup; pass it to "
+                                    "EvalBootstrapSetup instead.");
+    if (correction < folded)
+        multIntScalar(ctxt, uint64_t(1) << (folded - correction));
 }
 
 // The shared prefix of the two decode-first pipelines (EvalBootstrapStCFirst and
 // EvalFEFuncBootstrapExp): deplete -> SlotsToCoeffs -> sparse fold -> ModRaise ->
 // normalize -> PartialSum -> CoeffsToSlots -> conj+add -> pre-Chebyshev rescale.
-// `correction` is the exponent of the 2^-correction folded into the pre-raise
-// adjustment (AdjustCiphertext), `normalization` the scalar applied right after
+// `correction` is the runtime correction exponent; the precomputation folds 2^-foldedCorrection into
+// SlotsToCoeffs (see RescaleStCFirstOutput). `normalization` is the scalar applied right after
 // the raise. On return `ctxt.slots` is the effective CoeffsToSlots slot count
-// (2 * slots when sparsely packed); the caller restores it.
+// (2 * slots when sparsely packed); the caller restores it. `imag`, when given, receives the
+// imaginary channel of a CKKSDataType COMPLEX encoding (EvalFEFuncBootstrapExp's second channel).
 static void DecodeRaiseEncode(Ciphertext& ctxt,
     const int slots,
     const uint32_t correction,
     const double normalization,
-    const bool prescaled,
-    const char* who) {
+    const char* who,
+    Ciphertext* imag = nullptr) {
     Context& cc_ = ctxt.cc_;
     ContextData& cc = ctxt.cc;
     Ciphertext aux(cc_);
@@ -562,9 +591,10 @@ static void DecodeRaiseEncode(Ciphertext& ctxt,
         ctxt.slots = slots;
     }
 
-    // The remainder coincides with the mod-raise-first pipeline
-    // (ModRaise -> normalize -> PartialSum -> CtS encode).
-    ModRaise(ctxt, slots, correction, prescaled, sparse_encaps);
+    RescaleStCFirstOutput(ctxt, correction, cc.GetBootPrecomputation(slots).foldedCorrection);
+    // The remainder coincides with the mod-raise-first pipeline (ModRaise -> normalize -> PartialSum ->
+    // CtS encode); the scaling is already done, so the raise takes the prescaled path.
+    ModRaise(ctxt, slots, correction, /*prescaled=*/true, sparse_encaps);
 
     ctxt.multScalar(normalization, false);
     if (MODRAISE_WITH_P0) {
@@ -586,14 +616,23 @@ static void DecodeRaiseEncode(Ciphertext& ctxt,
         EvalCoeffsToSlots(ctxt, slots, false);
     }
 
-    // conj + add: both decode-first pipelines evaluate their Chebyshev series over one
-    // ciphertext (the real channel), with no ctxtEncI component.
+    // conj + add: the real channel. For COMPLEX FE the imaginary channel is (ctxt - conj) * X^{3N/2}
+    // (multiplication by -i), taken before the add, as EvalFEFuncBootstrapExp does.
     aux.conjugate(ctxt);
+    if (imag) {
+        imag->copy(ctxt);
+        imag->sub(aux);
+        imag->multMonomial(3 * cc.N / 2);
+    }
     ctxt.add(aux);
-    if (cc.rescaleTechnique == CKKS::FIXEDMANUAL)
-        ctxt.rescaleInternal();
-    else if (ctxt.NoiseLevel == 2)
-        ctxt.rescaleInternal(); // OpenFHE ModReduceInternalInPlace before the Chebyshev series
+    for (Ciphertext* channel : { &ctxt, imag }) {
+        if (!channel)
+            continue;
+        if (cc.rescaleTechnique == CKKS::FIXEDMANUAL)
+            channel->rescaleInternal();
+        else if (channel->NoiseLevel == 2)
+            channel->rescaleInternal(); // OpenFHE ModReduceInternalInPlace before the Chebyshev series
+    }
 }
 
 // log2(q0 / 2^p) rounded, as FHECKKSRNS::EvalFEFuncBootstrapExp computes it.
@@ -608,24 +647,30 @@ static int32_t FirstModulusShrinkDegree(const ContextData& cc) {
 // Unlike the mod-raise-first flavor, the SlotsToCoeffs decode runs on the
 // *depleted* input before the modulus raise, and there is no trailing decode
 // nor sparse doubling; the pipeline ends in the slots domain.
-static void BootstrapStCSingle(Ciphertext& ctxt, const int slots, const bool prescaled) {
+// `autoCorrection` is the two-iteration lowering (uint32_t(-1): none). There is no prescaled variant: the
+// pre-raise scaling is folded into the SlotsToCoeffs matrices.
+static void BootstrapStCSingle(Ciphertext& ctxt, const int slots, const uint32_t autoCorrection) {
     CudaNvtxRange r(std::string{ sc::current().function_name() });
 
     assert(slots >= ctxt.slots);
     const int old_slots = ctxt.slots;
 
     ContextData& cc = ctxt.cc;
+    const auto& precom = cc.GetBootPrecomputation(slots);
 
-    // Same prologue as the mod-raise-first flavor (q/p/deg/correction/pre/scalar).
+    // Same prologue as the mod-raise-first flavor (q/p/deg/pre/scalar). The correction: the lowered one,
+    // else an explicit factor (GetBootstrapCorrection), else the one folded at setup.
     int32_t deg = FirstModulusShrinkDegree(cc);
-    uint32_t correction = cc.GetBootPrecomputation(slots).correctionFactor - deg;
+    uint32_t correction = autoCorrection != static_cast<uint32_t>(-1) ? autoCorrection :
+        precom.correctionExplicit ? (deg < static_cast<int32_t>(precom.correctionFactor) ? precom.correctionFactor - deg : 0) :
+                                    precom.foldedCorrection;
     double post = std::pow(2, static_cast<double>(deg));
     double pre = 1. / post;
     uint64_t scalar = std::llround(post);
 
     double k = cc.GetBootK();
     double constantEvalMult = pre * (1.0 / (k * cc.N));
-    DecodeRaiseEncode(ctxt, slots, correction, constantEvalMult, prescaled, "Bootstrapping");
+    DecodeRaiseEncode(ctxt, slots, correction, constantEvalMult, "Bootstrapping");
 
     // Single-part approximate mod-reduction: EvalBootstrapStCFirst evaluates the
     // Chebyshev series over one ciphertext for REAL data (the OpenFHE default).
@@ -716,8 +761,9 @@ static void ValidateFEFunc(const Ciphertext& ctxt, const int slots, const std::v
 }
 
 // FHECKKSRNS::EvalFEFuncBootstrapExp: everything that does not depend on the target function.
-// Leaves `ctxt` holding exp(2 * pi * i * t), t = m / 2.
-static void FEFuncBootstrapExp(Ciphertext& ctxt, const int slots) {
+// Leaves `ctxt` holding exp(2 * pi * i * t), t = m / 2; for CKKSDataType COMPLEX `imag` gets the same of the
+// imaginary parts (the reference's second channel), else it must be null.
+static void FEFuncBootstrapExp(Ciphertext& ctxt, const int slots, Ciphertext* imag = nullptr) {
     CudaNvtxRange r(std::string{ sc::current().function_name() });
 
     assert(slots >= ctxt.slots);
@@ -725,21 +771,24 @@ static void FEFuncBootstrapExp(Ciphertext& ctxt, const int slots) {
     ContextData& cc = ctxt.cc;
     const auto& pre = cc.GetBootPrecomputation(slots);
 
-    // AdjustCiphertext(raised, 1.0, lvl): no correction factor (2^-0), the argument of the complex
-    // exponential must stay at the exact message scale; the runtime normalization is 2^-deg / N
+    // No correction factor (2^-0, folded 0 at setup): the argument of the complex exponential must stay
+    // at the exact message scale; the runtime normalization is 2^-deg / N
     // (K is folded into the CoeffsToSlots matrix, deg == 1 checked by ValidateFEFunc).
     const double shrink = std::pow(2, -FirstModulusShrinkDegree(cc));
-    DecodeRaiseEncode(ctxt, slots, /*correction=*/0, shrink / cc.N, /*prescaled=*/false, FE_FUNC_NAME);
+    DecodeRaiseEncode(ctxt, slots, /*correction=*/0, shrink / cc.N, FE_FUNC_NAME, imag);
 
-    auto table = pre.feExpCoefficients; // evalChebyshevSeries takes a non-const vector
-    evalChebyshevSeries(ctxt, table, -1.0, 1.0);
-    // Double-angle iterations: each squaring doubles the argument of the exponential.
-    for (uint32_t i = 0; i < pre.feDoubleAngleIts; ++i) {
-        ctxt.square();  // EvalSquareInPlace
-        ctxt.rescale(); // ModReduceInPlace (FIXEDMANUAL only)
+    for (Ciphertext* channel : { &ctxt, imag }) {
+        if (!channel)
+            continue;
+        auto table = pre.feExpCoefficients; // evalChebyshevSeries takes a non-const vector
+        evalChebyshevSeries(*channel, table, -1.0, 1.0);
+        // Double-angle iterations: each squaring doubles the argument of the exponential.
+        for (uint32_t i = 0; i < pre.feDoubleAngleIts; ++i) {
+            channel->square();  // EvalSquareInPlace
+            channel->rescale(); // ModReduceInPlace (FIXEDMANUAL only)
+        }
+        channel->slots = old_slots;
     }
-
-    ctxt.slots = old_slots;
 }
 
 // FHECKKSRNS::TwiceRealPart: series + conj(series).
@@ -747,6 +796,19 @@ static void TwiceRealPart(Ciphertext& series) {
     Ciphertext conj(series.cc_);
     conj.conjugate(series);
     series.add(conj);
+}
+
+// TwiceRealPartPair (ckksrns-fhe.cpp): 2Re(s0) + i*2Re(s1) = (s0 + i*s1) + conj(s0 - i*s1), one conjugation for
+// both channels; i = X^{N/2} is a free monomial multiplication. Leaves the result in s0.
+static void TwiceRealPartPair(Ciphertext& s0, Ciphertext& s1) {
+    s1.multMonomial(static_cast<int>(s0.cc.N / 2));
+    Ciphertext diff(s0.cc_);
+    diff.copy(s0);
+    diff.sub(s1);
+    s0.add(s1);
+    Ciphertext conj(s0.cc_);
+    conj.conjugate(diff);
+    s0.add(conj);
 }
 
 } // namespace FIDESlib::CKKS
@@ -759,11 +821,19 @@ void FIDESlib::CKKS::FEFuncBootstrap(Ciphertext& ctxt, const int slots, const st
     BootPrecomputationScope scope(ctxt.cc, BootPrecomputationKind::FE_FUNC);
     ValidateFEFunc(ctxt, slots, normalized, "FEFuncBootstrap");
 
-    FEFuncBootstrapExp(ctxt, slots);
+    const bool complex = ctxt.cc.GetBootPrecomputation(slots).isComplex;
+    Ciphertext imag(ctxt.cc_);
+    FEFuncBootstrapExp(ctxt, slots, complex ? &imag : nullptr);
     // EvalPoly == EvalPowers + EvalPolyWithPrecomp, dispatched on the series degree alike.
     auto powers = evalPowers(ctxt, normalized, /*fused=*/false);
     Ciphertext result = evalPolyWithPrecomp(powers, normalized, /*fused=*/false);
-    TwiceRealPart(result);
+    if (complex) {
+        auto powersIm = evalPowers(imag, normalized, /*fused=*/false);
+        Ciphertext resultIm = evalPolyWithPrecomp(powersIm, normalized, /*fused=*/false);
+        TwiceRealPartPair(result, resultIm);
+    } else {
+        TwiceRealPart(result);
+    }
     ctxt.copy(result);
 }
 
@@ -776,8 +846,14 @@ FIDESlib::CKKS::SeriesPowers FIDESlib::CKKS::FEFuncBootstrapPrecompute(Ciphertex
     if (normalized.size() <= 5)
         throw std::invalid_argument(FEFuncPrecomputeDegreeError());
 
-    FEFuncBootstrapExp(ctxt, slots);
-    return evalPowers(ctxt, normalized, /*fused=*/false);
+    const bool complex = ctxt.cc.GetBootPrecomputation(slots).isComplex;
+    Ciphertext imag(ctxt.cc_);
+    FEFuncBootstrapExp(ctxt, slots, complex ? &imag : nullptr);
+    auto powers = evalPowers(ctxt, normalized, /*fused=*/false);
+    // CKKSDataType COMPLEX: the imaginary channel's powers ride along, as seriesPowers::powersIm
+    if (complex)
+        powers.im = std::make_shared<SeriesPowers>(evalPowers(imag, normalized, /*fused=*/false));
+    return powers;
 }
 
 FIDESlib::CKKS::Ciphertext FIDESlib::CKKS::FEFuncBootstrapWithPrecomp(SeriesPowers& powers, const std::vector<std::complex<double>>& coefficients) {
@@ -806,7 +882,12 @@ FIDESlib::CKKS::Ciphertext FIDESlib::CKKS::FEFuncBootstrapWithPrecomp(SeriesPowe
     }
 
     Ciphertext result = evalPolyWithPrecomp(powers, normalized, /*fused=*/false);
-    TwiceRealPart(result);
+    if (powers.im) {
+        Ciphertext resultIm = evalPolyWithPrecomp(*powers.im, normalized, /*fused=*/false);
+        TwiceRealPartPair(result, resultIm);
+    } else {
+        TwiceRealPart(result);
+    }
     return result;
 }
 
@@ -889,10 +970,20 @@ void FIDESlib::CKKS::BootstrapStCFirst(Ciphertext& ctxt,
         throw std::invalid_argument("CKKS Bootstrapping only supported for 1 or 2 iterations.");
     }
     if (numIterations == 1) {
-        BootstrapStCSingle(ctxt, slots, prescaled);
+        BootstrapStCSingle(ctxt, slots, static_cast<uint32_t>(-1));
         return;
     }
-    BootstrapIterativeImpl(ctxt, slots, prescaled, precision, &BootstrapStCSingle, /*noiseAwareModReduce=*/true);
+    // EvalBootstrapStCFirstInternal: a defaulted factor is lowered for both passes and caps the precision
+    uint32_t cappedPrecision = precision;
+    if (pre.autoCorrection != static_cast<uint32_t>(-1)) {
+        cappedPrecision = std::min(precision, pre.autoPrecisionCap);
+        if (pre.autoPrecisionAdaptive)
+            cappedPrecision = std::min(cappedPrecision,
+                static_cast<uint32_t>(std::max<int32_t>(static_cast<int32_t>(precision) + pre.autoPrecisionOffset, 1)));
+    }
+    const uint32_t autoCorrection = pre.autoCorrection;
+    BootstrapIterativeImpl(ctxt, slots, prescaled, cappedPrecision,
+        [autoCorrection](Ciphertext& ct, int s, bool) { BootstrapStCSingle(ct, s, autoCorrection); }, /*noiseAwareModReduce=*/true);
 }
 
 double FIDESlib::CKKS::GetPreScaleFactor(Context& cc_, int slots) {

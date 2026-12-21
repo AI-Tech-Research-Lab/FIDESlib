@@ -11,7 +11,9 @@
 #                     reference patch (deps/fideslib-1.6.1-compile.patch), which
 #                     exposes the accessors FIDESlib needs and carries the
 #                     bootstrap/Chebyshev reference changes it must match.
-#                     Both patches also backport HYBRID_TERNARY (OpenFHE 8b0e4c6).
+#                     Both patches also backport from OpenFHE v1.6.2: HYBRID_TERNARY (8b0e4c6),
+#                     the HEORG24 security levels (247c691), complex FE functional
+#                     bootstrapping (c4355ef) and the StC-first/FE level saving (ae8c8b7).
 #                     Self-contained: no FIDESlib-specific fork branch is needed.
 #
 #   patch-minimal   - the official OpenFHE v1.6.1 release plus the compile-only

@@ -334,7 +334,7 @@ struct FeCase {
     CKKSDataType dataType = REAL;
     /// Multiplicative depth on top of GetFEFBTDepth(levelBudget, series, skd).
     int extraDepth = 2;
-    /// Encode the input this many levels above the depletion target (L0 - (lvlbDec + 2 + ext)).
+    /// Encode the input this many levels above the depletion target (L0 - (lvlbDec + 1)).
     uint32_t aboveDepletion = 0;
 };
 
@@ -353,6 +353,7 @@ struct FeFixture {
     uint32_t depth = 0;
     uint32_t slots = 0;
     std::vector<double> input;
+    std::vector<double> inputIm; ///< imaginary parts, COMPLEX only
     Ciphertext<DCRTPoly> ctxt;
 };
 
@@ -391,12 +392,15 @@ FeFixture MakeFeFixture(const FeCase& c, const Coeffs& longest) {
     for (uint32_t i = 0; i < fx.slots; ++i)
         fx.input[i] = -0.5 + static_cast<double>(i) / fx.slots;
 
-    const uint32_t level = fx.depth - (c.levelBudget[1] + 1) - c.aboveDepletion;
+    const uint32_t level = fx.depth + 1 + (c.tech == FLEXIBLEAUTOEXT) - (c.levelBudget[1] + 1) - c.aboveDepletion;
     Plaintext pt;
     if (c.dataType == COMPLEX) {
         std::vector<std::complex<double>> z(fx.slots);
-        for (uint32_t i = 0; i < fx.slots; ++i)
-            z[i] = { fx.input[i], 0.3 * std::sin(1.0 + i) };
+        fx.inputIm.resize(fx.slots);
+        for (uint32_t i = 0; i < fx.slots; ++i) {
+            fx.inputIm[i] = 0.3 * std::sin(1.0 + i);
+            z[i] = { fx.input[i], fx.inputIm[i] };
+        }
         pt = fx.cc->MakeCKKSPackedPlaintext(z, 1, level, nullptr, fx.slots);
     } else {
         pt = fx.cc->MakeCKKSPackedPlaintext(fx.input, 1, level, nullptr, fx.slots);
@@ -410,9 +414,10 @@ void LoadFixture(FeFixture& fx) {
     fx.cc->LoadContext(fx.keys.publicKey);
 }
 
-// Decrypts both results, checks they agree, and checks the GPU one against `expected`: the real
-// parts within kFunctionTolerance and, the output being real, the imaginary parts near zero.
-void ExpectDecryptsTo(FeFixture& fx, Ciphertext<DCRTPoly>& cpu, Ciphertext<DCRTPoly>& gpu, const std::vector<double>& expected, CKKSDataType dataType) {
+// Decrypts both results, checks they agree, and checks both against `expected` within kFunctionTolerance:
+// the real parts, and the imaginary parts against `expectedIm` (COMPLEX: f of the imaginary parts) or zero.
+void ExpectDecryptsTo(FeFixture& fx, Ciphertext<DCRTPoly>& cpu, Ciphertext<DCRTPoly>& gpu, const std::vector<double>& expected, CKKSDataType dataType,
+                      const std::vector<double>& expectedIm = {}) {
     Plaintext r1;
     fx.cc->Decrypt(fx.keys.secretKey, cpu, &r1);
     r1->SetLength(fx.slots);
@@ -430,17 +435,19 @@ void ExpectDecryptsTo(FeFixture& fx, Ciphertext<DCRTPoly>& cpu, Ciphertext<DCRTP
     double maxErr = 0.0, maxImag = 0.0;
     for (size_t i = 0; i < expected.size(); ++i) {
         maxErr = std::max({ maxErr, std::abs(v1[i].real() - expected[i]), std::abs(v2[i].real() - expected[i]) });
-        maxImag = std::max({ maxImag, std::abs(v1[i].imag()), std::abs(v2[i].imag()) });
+        const double im = expectedIm.empty() ? 0.0 : expectedIm[i];
+        maxImag = std::max({ maxImag, std::abs(v1[i].imag() - im), std::abs(v2[i].imag() - im) });
     }
-    std::cout << "max |decrypted - f| = " << maxErr << ", max |imag| = " << maxImag << std::endl;
+    std::cout << "max |decrypted - f| = " << maxErr << ", max |imag - f(imag)| = " << maxImag << std::endl;
     EXPECT_LT(maxErr, kFunctionTolerance);
     EXPECT_LT(maxImag, kFunctionTolerance);
 }
 
-std::vector<double> Expected(const FeFixture& fx, const FeTarget& t) {
-    std::vector<double> e(fx.input.size());
+std::vector<double> Expected(const FeFixture& fx, const FeTarget& t, bool imaginary = false) {
+    const auto& in = imaginary ? fx.inputIm : fx.input;
+    std::vector<double> e(in.size());
     for (size_t i = 0; i < e.size(); ++i)
-        e[i] = t.f(2.0 * t.radius * fx.input[i]);
+        e[i] = t.f(2.0 * t.radius * in[i]);
     return e;
 }
 
@@ -456,7 +463,7 @@ void RunFeFuncCase(const FeCase& c, const FeTarget& target) {
     auto gpu = fx.cc->EvalFEFuncBootstrap(fx.ctxt, *target.coeffs);
 
     ASSERT_EQ_CIPHERTEXT(cpu, gpu);
-    ExpectDecryptsTo(fx, cpu, gpu, Expected(fx, target), c.dataType);
+    ExpectDecryptsTo(fx, cpu, gpu, Expected(fx, target), c.dataType, Expected(fx, target, /*imaginary=*/true));
 }
 
 } // namespace
@@ -551,8 +558,8 @@ TEST(FeFuncBootstrap, InputAboveDepletionLevel) {
     }
 }
 
-// Case 9: CKKSDataType COMPLEX with nonzero imaginary parts, which the bootstrap discards (the
-// sparse fold is skipped for COMPLEX); the output is real.
+// Case 9: CKKSDataType COMPLEX: the real and imaginary parts are two channels sharing the decode, raise and
+// encode, recombined with one conjugation, so f(a + i*b) comes out as f(a) + i*f(b) (the sparse fold is skipped).
 TEST(FeFuncBootstrap, ComplexDataType) {
     FeCase full;
     full.dataType = COMPLEX;
@@ -563,6 +570,29 @@ TEST(FeFuncBootstrap, ComplexDataType) {
     sparse.dataType = COMPLEX;
     sparse.levelBudget = { 1, 1 };
     RunFeFuncCase(sparse, kSigmoid);
+}
+
+// Case 9b: COMPLEX through EvalFEFuncBootstrapPrecompute: both channels' powers are kept and shared by two functions.
+TEST(FeFuncBootstrap, ComplexSharedPrecomputation) {
+    FeCase c;
+    c.dataType = COMPLEX;
+    c.slots = 0;
+    auto fx = MakeFeFixture(c, *kGelu.coeffs);
+    auto cpuPowers = fx.cc->EvalFEFuncBootstrapPrecompute(fx.ctxt, *kGelu.coeffs);
+    std::vector<Ciphertext<DCRTPoly>> cpu;
+    for (const auto* t : { &kSigmoid, &kGelu })
+        cpu.push_back(fx.cc->EvalFEFuncBootstrapWithPrecomp(cpuPowers, *t->coeffs));
+
+    LoadFixture(fx);
+    auto gpuPowers = fx.cc->EvalFEFuncBootstrapPrecompute(fx.ctxt, *kGelu.coeffs);
+    size_t i = 0;
+    for (const auto* t : { &kSigmoid, &kGelu }) {
+        SCOPED_TRACE(t->name);
+        auto gpu = fx.cc->EvalFEFuncBootstrapWithPrecomp(gpuPowers, *t->coeffs);
+        ASSERT_EQ_CIPHERTEXT(cpu[i], gpu);
+        ExpectDecryptsTo(fx, cpu[i], gpu, Expected(fx, *t), COMPLEX, Expected(fx, *t, /*imaginary=*/true));
+        ++i;
+    }
 }
 
 

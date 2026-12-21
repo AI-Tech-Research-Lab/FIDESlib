@@ -12,18 +12,21 @@ index 8d0cb9b..334e7a0 100644
              auto cc = BinFHEContext();
              EXPECT_THROW(cc.GenerateBinFHEContext(ToyParams(dist), method), OpenFHEException)
 diff --git a/src/core/include/lattice/constants-lattice.h b/src/core/include/lattice/constants-lattice.h
-index 3ec82ef..3e1dc44 100644
+index 3ec82ef..7b40d5f 100644
 --- a/src/core/include/lattice/constants-lattice.h
 +++ b/src/core/include/lattice/constants-lattice.h
-@@ -47,9 +47,25 @@ enum SecretKeyDist {
+@@ -45,11 +45,26 @@ enum SecretKeyDist {
+     GAUSSIAN = 0,
+     UNIFORM_TERNARY = 1,  // Default value, all schemes support this key distribution
      SPARSE_TERNARY = 2,
-     SPARSE_ENCAPSULATED = 3,  // For more effient bootstrapping in SIMD schemes
-                               // (has been used for CKKS and BFV bootstrapping in literature)
-+    HYBRID_TERNARY = 4,       // Uniform ternary secret for the main computation; a sparse secret is used only
-+                              // for the modulus raise in CKKS bootstrapping (sparse secret encapsulation).
-+                              // Security is determined by the uniform ternary secret.
-+                              // HYBRID_TERNARY and SPARSE_ENCAPSULATED are recommended for CKKS bootstrapping,
-+                              // as they achieve a probability of failure below 2^-128
+-    SPARSE_ENCAPSULATED = 3,  // For more effient bootstrapping in SIMD schemes
+-                              // (has been used for CKKS and BFV bootstrapping in literature)
++    SPARSE_ENCAPSULATED = 3,  // Sparse ternary secret (Hamming weight 192) with sparse secret encapsulation for
++                              // the modulus raise in CKKS bootstrapping; security of a sparse secret
++                              // (use HE_SPARSE_H192_128). Kept for compatibility: prefer HYBRID_TERNARY.
++    HYBRID_TERNARY = 4,       // Uniform ternary secret with sparse secret encapsulation for the modulus raise in
++                              // CKKS bootstrapping; security of a uniform ternary secret (use HEORG24_*).
++                              // Recommended for CKKS bootstrapping (probability of failure below 2^-128).
      // BINARY = X, // Future implementation
  };
  
@@ -84,6 +87,217 @@ index e1f95ab..76b0186 100644
      /**
       * @brief Switches the format of an element over an arbitrary (non-power-of-two) cyclotomic ring with the
       * Bluestein-based transform, using the root of unity, big modulus and big root of unity of the parameters;
+diff --git a/src/core/include/lattice/stdlatticeparms.h b/src/core/include/lattice/stdlatticeparms.h
+index bf89a41..3066e11 100644
+--- a/src/core/include/lattice/stdlatticeparms.h
++++ b/src/core/include/lattice/stdlatticeparms.h
+@@ -30,7 +30,10 @@
+ //==================================================================================
+ 
+ /*
+-  Header for the standard values for Lattice Parms, as determined by homomorphicencryption.org
++  Header for the standard values for Lattice Parms, as determined by homomorphicencryption.org, by the
++  Security Guidelines for Implementing Homomorphic Encryption (IACR Communications in Cryptology 1(4), 2025,
++  https://cic.iacr.org/p/1/4/26; also ePrint 2024/463, https://eprint.iacr.org/2024/463), and by estimates
++  with the Lattice Estimator (https://github.com/malb/lattice-estimator, commit 6019056) for sparse secrets
+  */
+ 
+ #ifndef SRC_CORE_INCLUDE_LATTICE_STDLATTICEPARMS_H_
+@@ -45,35 +48,56 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "lattice/constants-lattice.h"
+ #include "utils/inttypes.h"
+ 
+ namespace lbcrypto {
+ 
+-// this is the representation of the standard lattice parameters defined in the
+-// Homomorphic Encryption Standard, as defined by
+-// http://homomorphicencryption.org
++// This is the representation of the standard lattice parameters defined in the Homomorphic Encryption Standard
++// (http://homomorphicencryption.org, HEStd_* security levels), in the Security Guidelines for Implementing
++// Homomorphic Encryption (IACR Communications in Cryptology 1(4), 2025, https://cic.iacr.org/p/1/4/26; also ePrint
++// 2024/463; HEORG24_* security levels), and by estimates with the Lattice Estimator
++// (https://github.com/malb/lattice-estimator, commit 6019056) for sparse secrets (HE_SPARSE_* security levels).
+ 
+-// given a distribution type and a security level, you can get the maxQ for a
+-// given ring dimension, and you can get the ring dimension given a maxQ
+-
+-// The code below is very specific to the layout of the DistributionType and
+-// SecurityLevel enums IF you change them, go look at and change byRing and
+-// byLogQ
++// Given a distribution type and a security level, you can get the maxQ for a given ring dimension, and you can
++// get the ring dimension given a maxQ.
+ 
+ /**
+- * @brief Secret key distribution used to select a table of the Homomorphic Encryption Standard.
+- * The enumerators must stay consecutive from 0 because they index the lookup tables in StdLatticeParm.
++ * @brief Secret key distribution used to select a table of security parameters.
+  */
+ enum DistributionType {
+-    HEStd_uniform,
+-    HEStd_error,
+-    HEStd_ternary,
++    HEStd_uniform,  ///< uniform secret (Homomorphic Encryption Standard only)
++    HEStd_error,    ///< Gaussian secret with standard deviation 3.19 (error distribution)
++    HEStd_ternary,  ///< uniform ternary secret
++    HEStd_sparse,   ///< sparse ternary secret of fixed Hamming weight (HE_SPARSE_* security levels only)
+ };
+ 
+ /**
+- * @brief Security level of the Homomorphic Encryption Standard (bits of security, classical or quantum attacks).
+- * HEStd_NotSet disables the standard-based parameter checks. The enumerators must stay consecutive from 0 because
+- * they index the lookup tables in StdLatticeParm.
++ * @brief Security level, i.e., the table of security parameters used to select or validate the ring dimension
++ * for the ciphertext modulus.
++ *
++ * HEStd_* levels are the tables of the Homomorphic Encryption Standard v1.1 (2018), extended to ring dimensions 2^16
++ * and 2^17 with the values of the Security Guidelines for Implementing Homomorphic Encryption; they are kept for
++ * backward compatibility.
++ *
++ * HEORG24_* levels are Table 5.2 of the Security Guidelines for Implementing Homomorphic Encryption (Bossuat et
++ * al., IACR Communications in Cryptology 1(4), 2025, https://cic.iacr.org/p/1/4/26; also ePrint 2024/463),
++ * estimated with the Lattice Estimator and the MATZOV cost model for uniform ternary (HEStd_ternary) and Gaussian
++ * (HEStd_error) secrets. They provide 128-, 192-, and 256-bit security against both classical and quantum
++ * attacks (there are no separate classical and quantum tables). They are recommended over the HEStd_* levels for
++ * new applications, as they reflect more recent cryptanalysis (the bounds on the ciphertext modulus are up to a
++ * few bits smaller).
++ *
++ * HE_SPARSE_H192_128 is the 128-bit classical security table for sparse ternary secrets of Hamming weight 192
++ * (the Hamming weight of SPARSE_TERNARY and SPARSE_ENCAPSULATED secret keys in OpenFHE) and ring dimensions 2^15,
++ * 2^16, and 2^17, intended for CKKS bootstrapping with sparse secrets. The work factors of the three rows (134.1,
++ * 134.0, and 135.7 bits for 2^15, 2^16, and 2^17, respectively) were obtained with the Lattice Estimator
++ * (https://github.com/malb/lattice-estimator, commit 6019056) using the MATZOV reduction cost model (best attack:
++ * bdd_mitm_hybrid). It uses the HEStd_sparse
++ * distribution type and is the recommended security level for sparse secrets.
++ *
++ * HEStd_NotSet disables the security-based parameter checks. New enumerators must be appended at the end because
++ * the values are stored in serialized cryptocontexts.
+  */
+ enum SecurityLevel {
+     HEStd_128_classic,
+@@ -83,6 +107,10 @@ enum SecurityLevel {
+     HEStd_192_quantum,
+     HEStd_256_quantum,
+     HEStd_NotSet,
++    HEORG24_128,         ///< 128-bit classical/quantum security (Security Guidelines 2024, Table 5.2)
++    HEORG24_192,         ///< 192-bit classical/quantum security (Security Guidelines 2024, Table 5.2)
++    HEORG24_256,         ///< 256-bit classical/quantum security (Security Guidelines 2024, Table 5.2)
++    HE_SPARSE_H192_128,  ///< 128-bit classical security for sparse ternary secrets of Hamming weight 192
+ };
+ 
+ /**
+@@ -108,8 +136,8 @@ SecurityLevel convertToSecurityLevel(uint32_t num);
+ std::ostream& operator<<(std::ostream& s, SecurityLevel sl);
+ 
+ /**
+- * @brief One row of the Homomorphic Encryption Standard parameter tables: for a secret key distribution,
+- * a ring dimension, and a security level, the largest supported bit size of the ciphertext modulus.
++ * @brief One row of the security parameter tables: for a secret key distribution, a ring dimension, and a security
++ * level, the largest supported bit size of the ciphertext modulus.
+  * The rows are stored in a static table and indexed by (distribution, security level), then by ring dimension
+  * (FindMaxQ) or by modulus bit size (FindRingDim).
+  */
+@@ -119,19 +147,10 @@ class StdLatticeParm {
+     SecurityLevel minSecLev;
+     uint32_t maxLogQ;
+ 
+-    // NOTE!!! the declaration below relies upon there being three possible values
+-    // for the first index (the distribution type), and six possible values for
+-    // the second index (the security level)
+-    // The values in the enums, above, meet this criteria
+-    // it's also important that the different values are numbered from 0-2
+-    // again, the enums above do this
+-    // DO NOT change the values of the enums to be anything other than consecutive
+-    // numbers starting from 0, or this code will break in strange ways, and you
+-    // will suffer MAKE SURE that the number of entries in the DistributionType
+-    // enum is == the first index, and MAKE SURE that the number of entries in the
+-    // SecurityLevel enum is == the second index
+-    static std::map<uint32_t, StdLatticeParm*> byRing[3][6];
+-    static std::map<uint32_t, StdLatticeParm*> byLogQ[3][6];
++    using TableKey = std::pair<DistributionType, SecurityLevel>;
++    using Table = std::map<uint32_t, StdLatticeParm*>;
++    static std::map<TableKey, Table> byRing;
++    static std::map<TableKey, Table> byLogQ;
+ 
+     static std::vector<StdLatticeParm> StandardLatticeParmSets;
+     static bool initialized;
+@@ -154,8 +173,8 @@ class StdLatticeParm {
+     static void initializeLookups() {
+         for (size_t i = 0; i < StandardLatticeParmSets.size(); i++) {
+             StdLatticeParm& s = StandardLatticeParmSets[i];
+-            byRing[static_cast<int>(s.distType)][static_cast<int>(s.minSecLev)][s.ringDim] = &s;
+-            byLogQ[static_cast<int>(s.distType)][static_cast<int>(s.minSecLev)][s.maxLogQ] = &s;
++            byRing[{s.distType, s.minSecLev}][s.ringDim] = &s;
++            byLogQ[{s.distType, s.minSecLev}][s.maxLogQ] = &s;
+         }
+         initialized = true;
+     }
+@@ -168,39 +187,41 @@ class StdLatticeParm {
+      * @return the maximum log2 of the ciphertext modulus, or 0 if the table has no row for this ring dimension
+      */
+     static uint32_t FindMaxQ(DistributionType distType, SecurityLevel minSecLev, uint32_t ringDim) {
+-        int distTypeIdx = static_cast<int>(distType);
+-        int minSecLevIdx = static_cast<int>(minSecLev);
+         if (!initialized)
+             initializeLookups();
+-        auto it = byRing[distTypeIdx][minSecLevIdx].find(ringDim);
+-        if (it == byRing[distTypeIdx][minSecLevIdx].end())
++        auto table = byRing.find({distType, minSecLev});
++        if (table == byRing.end())
+             return 0;
+-        return it->second->getMaxLogQ();
++        auto it = table->second.find(ringDim);
++        return (it == table->second.end()) ? 0 : it->second->getMaxLogQ();
+     }
+ 
+     /**
+      * @brief Finds the smallest tabulated ring dimension whose maximum modulus bit size is at least curLogQ.
++     * Throws if there is no table for the combination of distribution and security level (e.g., HEStd_sparse
++     * with an HEStd_* or HEORG24_* level, or HE_SPARSE_H192_128 with a non-sparse distribution).
+      * @param distType secret key distribution
+      * @param minSecLev required security level
+      * @param curLogQ log2 of the ciphertext modulus
+-     * @return the ring dimension, or twice the largest tabulated ring dimension if curLogQ exceeds every table row
++     * @return the ring dimension (the smallest tabulated ring dimension if curLogQ is below every table row),
++     * or twice the largest tabulated ring dimension if curLogQ exceeds every table row
+      */
+-    static uint32_t FindRingDim(DistributionType distType, SecurityLevel minSecLev, uint32_t curLogQ) {
+-        if (!initialized)
+-            initializeLookups();
+-        uint32_t prev = 0;
+-
+-        int distTypeIdx = static_cast<int>(distType);
+-        int minSecLevIdx = static_cast<int>(minSecLev);
+-        uint32_t n = 0;
+-        for (std::pair<const unsigned int, StdLatticeParm*>& it : byLogQ[distTypeIdx][minSecLevIdx]) {
+-            if ((curLogQ <= it.second->getMaxLogQ()) && (curLogQ > prev))
+-                return it.second->getRingDim();
+-            prev = it.second->getMaxLogQ();
+-            n = it.second->getRingDim();
+-        }
+-        return 2 * n;
+-    }
++    static uint32_t FindRingDim(DistributionType distType, SecurityLevel minSecLev, uint32_t curLogQ);
++
++    /**
++     * @brief Selects the secret key distribution column of the security tables for a secret key distribution and
++     * a security level, and checks that the tables have rows for this combination.
++     *
++     * HE_SPARSE_H192_128 requires a sparse secret of Hamming weight 192 (SPARSE_TERNARY or SPARSE_ENCAPSULATED) and
++     * maps to HEStd_sparse. All other security levels map GAUSSIAN to HEStd_error and every other secret key
++     * distribution to HEStd_ternary; for sparse secrets, this treats the secret as uniform ternary, which
++     * overestimates the security, so HE_SPARSE_H192_128 is recommended for sparse secrets instead.
++     * HEStd_NotSet is accepted with any secret key distribution (no tables are used in this case).
++     * @param secretKeyDist secret key distribution
++     * @param minSecLev required security level
++     * @return the distribution type indexing the security tables
++     */
++    static DistributionType GetDistributionType(SecretKeyDist secretKeyDist, SecurityLevel minSecLev);
+ 
+     DistributionType getDistType() const {
+         return distType;
 diff --git a/src/core/lib/lattice/constants-lattice-impl.cpp b/src/core/lib/lattice/constants-lattice-impl.cpp
 index 0c24fbf..61b6f6e 100644
 --- a/src/core/lib/lattice/constants-lattice-impl.cpp
@@ -115,8 +329,195 @@ index 0c24fbf..61b6f6e 100644
              // case BINARY:
              //     s << "BINARY";
              // break;
+diff --git a/src/core/lib/lattice/stdlatticeparms.cpp b/src/core/lib/lattice/stdlatticeparms.cpp
+index a359371..3a02517 100644
+--- a/src/core/lib/lattice/stdlatticeparms.cpp
++++ b/src/core/lib/lattice/stdlatticeparms.cpp
+@@ -30,7 +30,7 @@
+ //==================================================================================
+ 
+ /*
+-  Implementation for the standard values for Lattice Parms, as determined by homomorphicencryption.org
++  Implementation for the standard values for Lattice Parms; see stdlatticeparms.h for the sources of the tables
+  */
+ 
+ #include "lattice/stdlatticeparms.h"
+@@ -38,6 +38,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <ostream>
++#include <sstream>
+ #include <string>
+ #include <vector>
+ 
+@@ -61,6 +62,14 @@ SecurityLevel convertToSecurityLevel(const std::string& str) {
+         return HEStd_256_quantum;
+     else if (str == "HEStd_NotSet")
+         return HEStd_NotSet;
++    else if (str == "HEORG24_128")
++        return HEORG24_128;
++    else if (str == "HEORG24_192")
++        return HEORG24_192;
++    else if (str == "HEORG24_256")
++        return HEORG24_256;
++    else if (str == "HE_SPARSE_H192_128")
++        return HE_SPARSE_H192_128;
+ 
+     OPENFHE_THROW(std::string("Unknown SecurityLevel ") + str);
+ }
+@@ -74,6 +83,10 @@ SecurityLevel convertToSecurityLevel(uint32_t num) {
+         case HEStd_128_quantum:
+         case HEStd_192_quantum:
+         case HEStd_256_quantum:
++        case HEORG24_128:
++        case HEORG24_192:
++        case HEORG24_256:
++        case HE_SPARSE_H192_128:
+             return secLevel;
+         default:
+             break;
+@@ -105,6 +118,18 @@ std::ostream& operator<<(std::ostream& s, SecurityLevel sl) {
+         case HEStd_NotSet:
+             s << "HEStd_NotSet";
+             break;
++        case HEORG24_128:
++            s << "HEORG24_128";
++            break;
++        case HEORG24_192:
++            s << "HEORG24_192";
++            break;
++        case HEORG24_256:
++            s << "HEORG24_256";
++            break;
++        case HE_SPARSE_H192_128:
++            s << "HE_SPARSE_H192_128";
++            break;
+         default:
+             s << "UNKNOWN";
+             break;
+@@ -112,11 +137,47 @@ std::ostream& operator<<(std::ostream& s, SecurityLevel sl) {
+     return s;
+ }
+ 
+-std::map<uint32_t, StdLatticeParm*> StdLatticeParm::byRing[3][6];
+-std::map<uint32_t, StdLatticeParm*> StdLatticeParm::byLogQ[3][6];
++std::map<StdLatticeParm::TableKey, StdLatticeParm::Table> StdLatticeParm::byRing;
++std::map<StdLatticeParm::TableKey, StdLatticeParm::Table> StdLatticeParm::byLogQ;
+ 
+ bool StdLatticeParm::initialized = false;
+ 
++uint32_t StdLatticeParm::FindRingDim(DistributionType distType, SecurityLevel minSecLev, uint32_t curLogQ) {
++    if (!initialized)
++        initializeLookups();
++
++    auto found = byLogQ.find({distType, minSecLev});
++    if (found == byLogQ.end()) {
++        std::ostringstream os;
++        os << "No security table for distribution type " << static_cast<int>(distType) << " and security level "
++           << minSecLev << " (HE_SPARSE_H192_128 is for sparse secrets only, the other levels for non-sparse ones)";
++        OPENFHE_THROW(os.str());
++    }
++
++    uint32_t prev = 0;
++    uint32_t n = 0;
++    for (const auto& it : found->second) {
++        if ((curLogQ <= it.second->getMaxLogQ()) && (curLogQ > prev))
++            return it.second->getRingDim();
++        prev = it.second->getMaxLogQ();
++        n = it.second->getRingDim();
++    }
++    return 2 * n;
++}
++
++DistributionType StdLatticeParm::GetDistributionType(SecretKeyDist secretKeyDist, SecurityLevel minSecLev) {
++    const bool sparseSecret = (secretKeyDist == SPARSE_TERNARY) || (secretKeyDist == SPARSE_ENCAPSULATED);
++    if (minSecLev == HE_SPARSE_H192_128) {
++        if (!sparseSecret) {
++            OPENFHE_THROW(
++                    "HE_SPARSE_H192_128 is defined only for sparse secrets of Hamming weight 192 (SPARSE_TERNARY or "
++                    "SPARSE_ENCAPSULATED); use HEORG24_128 for uniform ternary and Gaussian secrets");
++        }
++        return HEStd_sparse;
++    }
++    return (secretKeyDist == GAUSSIAN) ? HEStd_error : HEStd_ternary;
++}
++
+ // this is a collection of all of the parameter sets
+ // the constructor for each one saves and indexes it so that you can search for
+ // it with static methods in the StdLatticeParm class
+@@ -258,6 +319,70 @@ std::vector<StdLatticeParm> StdLatticeParm::StandardLatticeParmSets({
+         StdLatticeParm(HEStd_ternary, 131072, HEStd_128_quantum, 3348),
+         StdLatticeParm(HEStd_ternary, 131072, HEStd_192_quantum, 2301),
+         StdLatticeParm(HEStd_ternary, 131072, HEStd_256_quantum, 1784),
++
++        // Table 5.2 of the Security Guidelines for Implementing Homomorphic Encryption (IACR Communications in
++        // Cryptology 1(4), 2025, https://cic.iacr.org/p/1/4/26; also ePrint 2024/463): maximal log2(q) for Gaussian
++        // error with standard deviation 3.19, estimated with the Lattice Estimator (commit 8f1ff7e) and the
++        // RC.MATZOV cost model. The levels apply to both classical and quantum attacks.
++        // There are no rows for N = 1024 at the 192- and 256-bit levels.
++        StdLatticeParm(HEStd_ternary, 1024, HEORG24_128, 26),
++        StdLatticeParm(HEStd_ternary, 2048, HEORG24_128, 53),
++        StdLatticeParm(HEStd_ternary, 2048, HEORG24_192, 36),
++        StdLatticeParm(HEStd_ternary, 2048, HEORG24_256, 27),
++        StdLatticeParm(HEStd_ternary, 4096, HEORG24_128, 106),
++        StdLatticeParm(HEStd_ternary, 4096, HEORG24_192, 73),
++        StdLatticeParm(HEStd_ternary, 4096, HEORG24_256, 56),
++        StdLatticeParm(HEStd_ternary, 8192, HEORG24_128, 214),
++        StdLatticeParm(HEStd_ternary, 8192, HEORG24_192, 147),
++        StdLatticeParm(HEStd_ternary, 8192, HEORG24_256, 114),
++        StdLatticeParm(HEStd_ternary, 16384, HEORG24_128, 430),
++        StdLatticeParm(HEStd_ternary, 16384, HEORG24_192, 297),
++        StdLatticeParm(HEStd_ternary, 16384, HEORG24_256, 230),
++        StdLatticeParm(HEStd_ternary, 32768, HEORG24_128, 868),
++        StdLatticeParm(HEStd_ternary, 32768, HEORG24_192, 597),
++        StdLatticeParm(HEStd_ternary, 32768, HEORG24_256, 462),
++        StdLatticeParm(HEStd_ternary, 65536, HEORG24_128, 1747),
++        StdLatticeParm(HEStd_ternary, 65536, HEORG24_192, 1199),
++        StdLatticeParm(HEStd_ternary, 65536, HEORG24_256, 929),
++        StdLatticeParm(HEStd_ternary, 131072, HEORG24_128, 3523),
++        StdLatticeParm(HEStd_ternary, 131072, HEORG24_192, 2411),
++        StdLatticeParm(HEStd_ternary, 131072, HEORG24_256, 1866),
++
++        StdLatticeParm(HEStd_error, 1024, HEORG24_128, 28),
++        StdLatticeParm(HEStd_error, 2048, HEORG24_128, 55),
++        StdLatticeParm(HEStd_error, 2048, HEORG24_192, 38),
++        StdLatticeParm(HEStd_error, 2048, HEORG24_256, 30),
++        StdLatticeParm(HEStd_error, 4096, HEORG24_128, 108),
++        StdLatticeParm(HEStd_error, 4096, HEORG24_192, 75),
++        StdLatticeParm(HEStd_error, 4096, HEORG24_256, 58),
++        StdLatticeParm(HEStd_error, 8192, HEORG24_128, 216),
++        StdLatticeParm(HEStd_error, 8192, HEORG24_192, 149),
++        StdLatticeParm(HEStd_error, 8192, HEORG24_256, 116),
++        StdLatticeParm(HEStd_error, 16384, HEORG24_128, 432),
++        StdLatticeParm(HEStd_error, 16384, HEORG24_192, 299),
++        StdLatticeParm(HEStd_error, 16384, HEORG24_256, 232),
++        StdLatticeParm(HEStd_error, 32768, HEORG24_128, 870),
++        StdLatticeParm(HEStd_error, 32768, HEORG24_192, 599),
++        StdLatticeParm(HEStd_error, 32768, HEORG24_256, 464),
++        StdLatticeParm(HEStd_error, 65536, HEORG24_128, 1749),
++        StdLatticeParm(HEStd_error, 65536, HEORG24_192, 1201),
++        StdLatticeParm(HEStd_error, 65536, HEORG24_256, 931),
++        StdLatticeParm(HEStd_error, 131072, HEORG24_128, 3525),
++        StdLatticeParm(HEStd_error, 131072, HEORG24_192, 2413),
++        StdLatticeParm(HEStd_error, 131072, HEORG24_256, 1868),
++
++        // 128-bit classical security for sparse ternary secrets of Hamming weight 192 (the Hamming weight of
++        // SPARSE_TERNARY and SPARSE_ENCAPSULATED secret keys) for the ring dimensions used in CKKS bootstrapping.
++        // The work factors below were obtained with the Lattice Estimator (https://github.com/malb/lattice-estimator,
++        // commit 6019056) for error standard deviation 3.19 using the MATZOV reduction cost model; the best attack
++        // for all three sets is bdd_mitm_hybrid:
++        //   N = 32768,  log2(q) = 767:  134.1 bits
++        //   N = 65536,  log2(q) = 1553: 134.0 bits
++        //   N = 131072, log2(q) = 3104: 135.7 bits
++        // Ciphertext moduli below 767 bits map to N = 32768.
++        StdLatticeParm(HEStd_sparse, 32768, HE_SPARSE_H192_128, 767),
++        StdLatticeParm(HEStd_sparse, 65536, HE_SPARSE_H192_128, 1553),
++        StdLatticeParm(HEStd_sparse, 131072, HE_SPARSE_H192_128, 3104),
+ });
+ 
+ } /* namespace lbcrypto */
 diff --git a/src/pke/include/cryptocontext.h b/src/pke/include/cryptocontext.h
-index 4e523e7..071223b 100644
+index 4e523e7..05dc9a1 100644
 --- a/src/pke/include/cryptocontext.h
 +++ b/src/pke/include/cryptocontext.h
 @@ -2285,12 +2285,13 @@ class CryptoContextImpl : public Serializable {
@@ -259,6 +660,79 @@ index 4e523e7..071223b 100644
      }
  
      /**
+@@ -3726,9 +3739,18 @@ class CryptoContextImpl : public Serializable {
+     /**
+      * @brief Evaluates bootstrapping on a ciphertext using FFT-like or linear method. Supported only in CKKS.
+      *
++     * In the StC-first variant (BTSlotsEncoding in EvalBootstrapSetup) with numIterations = 2 and a defaulted
++     * correction factor, the factor is lowered automatically to the two-iteration optimum
++     * (FHECKKSRNS::AUTO_ITERATION_CORRECTION_FACTOR: 8 for uniform secrets, 9 for the sparse family) for both
++     * passes, and the error scaling given by @p precision is capped at what that factor carries (calibrated
++     * for messages within the unit range). A factor set explicitly (EvalBootstrapSetup or
++     * SetCKKSBootCorrectionFactor) disables both; larger messages calibrate that way, measuring the
++     * single-iteration precision at the explicit factor.
++     *
+      * @param ciphertext     Input ciphertext.
+      * @param numIterations  Number of Meta-BTS iterations to improve precision.
+-     * @param precision      Initial bootstrapping precision (set to 0 for default; tune experimentally).
++     * @param precision      Precision of a single bootstrapping round, used by the second iteration to scale the
++     * error (measure it experimentally, minus a buffer of about 5 bits).
+      * @return Refreshed ciphertext.
+      */
+     Ciphertext<Element> EvalBootstrap(ConstCiphertext<Element>& ciphertext, uint32_t numIterations = 1,
+@@ -3774,9 +3796,10 @@ class CryptoContextImpl : public Serializable {
+      *
+      * The message is embedded into half of the series period (t = m/2), so the input must lie in [-1/2, 1/2)
+      * and @p coefficients must be the Fourier extension of the target function over that domain. The result
+-     * is 2*Re(c_0 + sum_{j>=1} c_j exp(2*Pi*i*j*t)) and is therefore always real-valued: with CKKSDataType
+-     * COMPLEX the imaginary part of each input slot is discarded and the output slots have zero imaginary
+-     * part. Use CKKSDataType REAL unless complex intermediates are needed elsewhere in the computation.
++     * is 2*Re(c_0 + sum_{j>=1} c_j exp(2*Pi*i*j*t)), applied slot-wise. With CKKSDataType REAL it is applied
++     * to the (real) slot values. With CKKSDataType COMPLEX it is applied to the real and imaginary parts
++     * separately (a slot a + ib yields f(a) + i f(b)), which processes two ciphertexts instead of one, so use
++     * CKKSDataType REAL unless complex values are needed.
+      *
+      * @param ciphertext    Input ciphertext, with slot values in [-1/2, 1/2).
+      * @param coefficients  Fourier coefficients c_j of the target function, c_0 first.
+@@ -3845,14 +3868,25 @@ class CryptoContextImpl : public Serializable {
+      * @param depthLeveledComputation  Depth reserved for a leveled computation between EvalFBTNoDecoding and
+      *                                 EvalHomDecoding.
+      * @param order                    Order of the trigonometric Hermite interpolation (1, 2 or 3).
++     * @param numValues                Number of values encrypted in the RLWE input (0 = as many as the slots
++     *                                 hold: N for full packing, numSlots for sparse packing). With full packing,
++     *                                 more than N/2 values occupy both coefficient halves and two ciphertexts
++     *                                 are processed; N/2 values occupy the lower half and one ciphertext is
++     *                                 processed, at half the cost of the modular reduction and the look-up table.
++     *                                 The layout does not depend on the CKKS data type. With more than N/2 values,
++     *                                 the imaginary parts of the slots carry data, so set CKKSDataType COMPLEX if
++     *                                 complex plaintexts are encoded or the CKKS ciphertext is decrypted before
++     *                                 EvalHomDecoding (REAL encoding zeroes the imaginary parts and REAL
++     *                                 decryption treats them as noise).
+      */
+     template <typename VectorDataType>
+     void EvalFBTSetup(const std::vector<VectorDataType>& coeffs, uint32_t numSlots, const BigInteger& PIn,
+                       const BigInteger& POut, const BigInteger& Bigq, const PublicKey<DCRTPoly>& pubKey,
+                       const std::vector<uint32_t>& dim1, const std::vector<uint32_t>& levelBudget,
+-                      uint32_t lvlsAfterBoot = 0, uint32_t depthLeveledComputation = 0, size_t order = 1) {
++                      uint32_t lvlsAfterBoot = 0, uint32_t depthLeveledComputation = 0, size_t order = 1,
++                      uint32_t numValues = 0) {
+         m_scheme->EvalFBTSetup(*this, coeffs, numSlots, PIn, POut, Bigq, pubKey, dim1, levelBudget, lvlsAfterBoot,
+-                               depthLeveledComputation, order);
++                               depthLeveledComputation, order, numValues);
+     }
+ 
+     /**
+@@ -4012,6 +4046,10 @@ class CryptoContextImpl : public Serializable {
+     /**
+      * @brief Sets the correction factor of CKKS bootstrapping. Supported only in CKKS.
+      *
++     * Marks the factor as a user override: StC-first bootstrapping applies it at runtime (lowered relative to the
++     * factor folded at setup; raising it requires a new EvalBootstrapSetup), and the automatic two-iteration
++     * lowering is disabled in its favor (see EvalBootstrap).
++     *
+      * @param cf  The correction factor.
+      */
+     void SetCKKSBootCorrectionFactor(uint32_t cf) {
 diff --git a/src/pke/include/scheme/ckksrns/ckksrns-advancedshe.h b/src/pke/include/scheme/ckksrns/ckksrns-advancedshe.h
 index 6f435f2..aad6af4 100644
 --- a/src/pke/include/scheme/ckksrns/ckksrns-advancedshe.h
@@ -349,7 +823,7 @@ index 6f435f2..aad6af4 100644
      //------------------------------------------------------------------------------
      // EVAL POLYNOMIAL
 diff --git a/src/pke/include/scheme/ckksrns/ckksrns-fhe.h b/src/pke/include/scheme/ckksrns/ckksrns-fhe.h
-index 95b9ff5..15d0672 100644
+index 95b9ff5..374ba62 100644
 --- a/src/pke/include/scheme/ckksrns/ckksrns-fhe.h
 +++ b/src/pke/include/scheme/ckksrns/ckksrns-fhe.h
 @@ -34,6 +34,7 @@
@@ -360,7 +834,24 @@ index 95b9ff5..15d0672 100644
  #include <map>
  #include <memory>
  #include <string>
-@@ -153,13 +154,14 @@ using namespace std::literals::complex_literals;
+@@ -120,6 +121,16 @@ class CKKSBootstrapPrecom {
+     enum BootstrapVariant : uint32_t { BOOTSTRAP = 0, FBT = 1, FEFBT = 2 };
+     BootstrapVariant m_variant = BOOTSTRAP;
+ 
++    // FBT only: true when a full packing imports more than N/2 RLWE values (both coefficient halves), so the real
++    // and imaginary channels of the homomorphic encoding are processed as two ciphertexts. Set by EvalFBTSetup from
++    // its numValues argument; not serialized, for the same reason as m_variant.
++    bool m_FBTComplexPacking = false;
++
++    // exponent c of the correction 2^-c folded into the SlotsToCoeffs matrix of StC-first bootstrapping (see
++    // GetStCFirstDecodingScale). A correction factor lowered after setup is applied on top of it at runtime. Not
++    // serialized, for the same reason as m_variant: the matrices are rebuilt after deserialization, which sets it.
++    uint32_t m_foldedCorrection = 0;
++
+     template <class Archive>
+     void save(Archive& ar) const {
+         ar(cereal::make_nvp("dim1_Enc", m_paramsEnc.g));
+@@ -153,13 +164,17 @@ using namespace std::literals::complex_literals;
   * multiplicative depth these procedures consume. All bootstrapping flavors require HYBRID key switching.
   */
  class FHECKKSRNS : public FHERNS {
@@ -369,6 +860,9 @@ index 95b9ff5..15d0672 100644
      // correction factor, which we scale the message by to improve precision
      uint32_t m_correctionFactor;
  
++    // true when the correction factor was set by the user
++    bool m_correctionFactorExplicit = false;
++
      // key tuple is dim1, levelBudgetEnc, levelBudgetDec
      std::map<uint32_t, std::shared_ptr<CKKSBootstrapPrecom>> m_bootPrecomMap;
  
@@ -376,7 +870,7 @@ index 95b9ff5..15d0672 100644
      using ParmType = typename DCRTPoly::Params;
      using DugType = typename DCRTPoly::DugType;
      using DggType = typename DCRTPoly::DggType;
-@@ -197,7 +199,8 @@ class FHECKKSRNS : public FHERNS {
+@@ -197,7 +212,8 @@ class FHECKKSRNS : public FHERNS {
       */
      void EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::vector<uint32_t> levelBudget,
                              std::vector<uint32_t> dim1, uint32_t slots, uint32_t correctionFactor, bool precompute,
@@ -386,7 +880,93 @@ index 95b9ff5..15d0672 100644
  
      std::shared_ptr<std::map<uint32_t, EvalKey<DCRTPoly>>> EvalBootstrapKeyGen(const PrivateKey<DCRTPoly> privateKey,
                                                                                 uint32_t slots) override;
-@@ -747,6 +750,21 @@ class FHECKKSRNS : public FHERNS {
+@@ -239,6 +255,17 @@ class FHECKKSRNS : public FHERNS {
+     Ciphertext<DCRTPoly> EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>& ciphertext, uint32_t numIterations,
+                                                uint32_t precision) const override;
+ 
++  private:
++    /**
++     * Implementation of EvalBootstrapStCFirst. In the two-iteration case a defaulted correction factor is
++     * lowered to about 8 for both passes (see AUTO_ITERATION_CORRECTION_FACTOR), passed down here as the
++     * correction to apply; the all-ones sentinel keeps the single-iteration behavior (the folded default, or
++     * an explicit override).
++     */
++    Ciphertext<DCRTPoly> EvalBootstrapStCFirstInternal(ConstCiphertext<DCRTPoly>& ciphertext, uint32_t numIterations,
++                                                       uint32_t precision, uint32_t autoCorrection) const;
++
++  public:
+     /**
+      * Sets up FE (Fourier extension) functional bootstrapping for a given number of slots and precomputes the
+      * plaintexts of its SlotsToCoeffs and CoeffsToSlots transforms. Requires HYBRID key switching and the 64-bit
+@@ -257,8 +284,9 @@ class FHECKKSRNS : public FHERNS {
+      * Refreshes a ciphertext and evaluates a function on it in one pass by evaluating the Fourier extension of
+      * the function over the bootstrapped message: SlotsToCoeffs, modulus raise, CoeffsToSlots, the complex
+      * exponential exp(2*Pi*i*t) with t = m/2 (the message is embedded into half of the period), the series
+-     * sum_j c_j exp(2*Pi*i*j*t) and twice its real part. The result is real-valued; with CKKSDataType COMPLEX the
+-     * imaginary parts of the input slots are discarded.
++     * sum_j c_j exp(2*Pi*i*j*t) and twice its real part. The function is applied slot-wise: for CKKSDataType REAL
++     * to the (real) slot values, and for COMPLEX to the real and imaginary parts separately (a slot a + ib yields
++     * f(a) + i f(b)), the two channels being processed as two ciphertexts as in EvalBootstrapStCFirst.
+      *
+      * @param ciphertext the input ciphertext, with slot values in [-1/2, 1/2)
+      * @param coefficients Fourier coefficients c_j of the target function over [-1/2, 1/2), c_0 first
+@@ -316,12 +344,16 @@ class FHECKKSRNS : public FHERNS {
+      * @param depthLeveledComputation multiplicative depth reserved for a leveled computation applied between
+      * EvalFBTNoDecoding (or EvalMVBNoDecoding) and EvalHomDecoding
+      * @param order order of the trigonometric Hermite interpolation (1, 2 or 3)
++     * @param numValues number of values encrypted in the RLWE input (0 = as many as the slots hold: N for full
++     * packing, numSlots for sparse packing). With full packing, more than N/2 values occupy both coefficient halves
++     * (two ciphertexts are processed) and N/2 values the lower half (one ciphertext), independently of the CKKS data
++     * type (see CryptoContextImpl::EvalFBTSetup for when COMPLEX is needed).
+      */
+     void EvalFBTSetup(const CryptoContextImpl<DCRTPoly>& cc, const std::vector<std::complex<double>>& coefficients,
+                       uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                       const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                       const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot = 0,
+-                      uint32_t depthLeveledComputation = 0, size_t order = 1) override;
++                      uint32_t depthLeveledComputation = 0, size_t order = 1, uint32_t numValues = 0) override;
+ 
+     /**
+      * Sets up CKKS functional bootstrapping of a look-up table for a given number of slots: computes the depth of
+@@ -346,12 +378,16 @@ class FHECKKSRNS : public FHERNS {
+      * @param depthLeveledComputation multiplicative depth reserved for a leveled computation applied between
+      * EvalFBTNoDecoding (or EvalMVBNoDecoding) and EvalHomDecoding
+      * @param order order of the trigonometric Hermite interpolation (1, 2 or 3)
++     * @param numValues number of values encrypted in the RLWE input (0 = as many as the slots hold: N for full
++     * packing, numSlots for sparse packing). With full packing, more than N/2 values occupy both coefficient halves
++     * (two ciphertexts are processed) and N/2 values the lower half (one ciphertext), independently of the CKKS data
++     * type (see CryptoContextImpl::EvalFBTSetup for when COMPLEX is needed).
+      */
+     void EvalFBTSetup(const CryptoContextImpl<DCRTPoly>& cc, const std::vector<int64_t>& coefficients,
+                       uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                       const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                       const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot = 0,
+-                      uint32_t depthLeveledComputation = 0, size_t order = 1) override;
++                      uint32_t depthLeveledComputation = 0, size_t order = 1, uint32_t numValues = 0) override;
+ 
+     /**
+      * Functional bootstrapping of a look-up table: modulus raise, CoeffsToSlots, approximation of the complex
+@@ -460,7 +496,8 @@ class FHECKKSRNS : public FHERNS {
+      * @param initialScaling scale of the imported message (the RLWE ciphertext modulus the input was encrypted
+      * under)
+      * @param order order of the trigonometric Hermite interpolation (1, 2 or 3)
+-     * @return the powers of the complex exponential (real and imaginary parts for full packing)
++     * @return the powers of the complex exponential (real and imaginary parts for full packing with more than N/2
++     * values, see EvalFBTSetup)
+      */
+     std::shared_ptr<seriesPowers<DCRTPoly>> EvalMVBPrecompute(ConstCiphertext<DCRTPoly>& ciphertext,
+                                                               const std::vector<std::complex<double>>& coeffs,
+@@ -480,7 +517,8 @@ class FHECKKSRNS : public FHERNS {
+      * @param initialScaling scale of the imported message (the RLWE ciphertext modulus the input was encrypted
+      * under)
+      * @param order order of the trigonometric Hermite interpolation (1, 2 or 3)
+-     * @return the powers of the complex exponential (real and imaginary parts for full packing)
++     * @return the powers of the complex exponential (real and imaginary parts for full packing with more than N/2
++     * values, see EvalFBTSetup)
+      */
+     std::shared_ptr<seriesPowers<DCRTPoly>> EvalMVBPrecompute(ConstCiphertext<DCRTPoly>& ciphertext,
+                                                               const std::vector<int64_t>& coeffs, uint32_t digitBitSize,
+@@ -747,6 +785,21 @@ class FHECKKSRNS : public FHERNS {
       * @param radix accumulation branching factor (power of two; 2 = plain doubling)
       */
      static void EvalPartialSumInPlace(Ciphertext<DCRTPoly>& ct, uint32_t stride, uint32_t size, uint32_t radix);
@@ -408,7 +988,19 @@ index 95b9ff5..15d0672 100644
  
      //------------------------------------------------------------------------------
      // SERIALIZATION
-@@ -793,7 +811,7 @@ class FHECKKSRNS : public FHERNS {
+@@ -783,7 +836,10 @@ class FHECKKSRNS : public FHERNS {
+      * Multiplicative depth consumed by CKKS bootstrapping: the approximate modular reduction (Chebyshev
+      * interpolation and double-angle iterations, selected by the secret key distribution) plus the CoeffsToSlots
+      * and SlotsToCoeffs level budgets. Add the number of levels needed after bootstrapping to obtain the
+-     * multiplicative depth of the cryptocontext.
++     * multiplicative depth of the cryptocontext. In the StC-first variant (BTSlotsEncoding), SlotsToCoeffs is
++     * performed first, so the input needs levelBudget[1] levels and the output keeps that many for the next
++     * bootstrapping: the levels added on top of this depth are the ones available for computation between two
++     * bootstrappings.
+      *
+      * @param levelBudget levels spent on CoeffsToSlots and SlotsToCoeffs, respectively
+      * @param secretKeyDist secret key distribution of the cryptocontext
+@@ -793,7 +849,7 @@ class FHECKKSRNS : public FHERNS {
  
      /**
       * Multiplicative depth consumed by functional bootstrapping (EvalFBT): the CoeffsToSlots and SlotsToCoeffs
@@ -417,7 +1009,7 @@ index 95b9ff5..15d0672 100644
       * bits) selects the approximation tables: a first modulus above 60 bits gives the sparse secret Hamming weight
       * 64 and uses the K = 28 tables of SPARSE_TERNARY, which need one more level than the K = 16 tables of the
       * default Hamming weight 32 (see CryptoParametersCKKSRNS::SparseKSHammingWeight).
-@@ -803,7 +821,7 @@ class FHECKKSRNS : public FHERNS {
+@@ -803,7 +859,7 @@ class FHECKKSRNS : public FHERNS {
       * @param PInput plaintext modulus of the RLWE input
       * @param order order of the trigonometric Hermite interpolation (1, 2 or 3)
       * @param skd secret key distribution of the cryptocontext
@@ -426,13 +1018,16 @@ index 95b9ff5..15d0672 100644
       * @return the multiplicative depth consumed by EvalFBT
       */
      template <typename VectorDataType>
-@@ -814,13 +832,13 @@ class FHECKKSRNS : public FHERNS {
+@@ -814,13 +870,15 @@ class FHECKKSRNS : public FHERNS {
      /**
       * Multiplicative depth consumed by FE functional bootstrapping (EvalFEFuncBootstrap): the CoeffsToSlots and
       * SlotsToCoeffs level budgets, the complex exponential approximation and its double-angle iterations (selected
 -     * by the secret key distribution and, for SPARSE_ENCAPSULATED, by firstModSize as in GetFBTDepth), and the
+-     * evaluation of the Fourier series.
 +     * by the secret key distribution and, for SPARSE_ENCAPSULATED and HYBRID_TERNARY, by firstModSize as in GetFBTDepth), and the
-      * evaluation of the Fourier series.
++     * evaluation of the Fourier series. SlotsToCoeffs is performed first, so the input needs levelBudget[1] levels
++     * and the output keeps that many for the next bootstrapping: the levels added on top of this depth are the ones
++     * available for computation between two FE functional bootstrappings.
       *
       * @param levelBudget levels spent on CoeffsToSlots and SlotsToCoeffs, respectively
       * @param coefficients Fourier coefficients of the function to be evaluated
@@ -442,7 +1037,7 @@ index 95b9ff5..15d0672 100644
       * @return the multiplicative depth consumed by EvalFEFuncBootstrap
       */
      template <typename VectorDataType>
-@@ -837,7 +855,7 @@ class FHECKKSRNS : public FHERNS {
+@@ -837,7 +895,7 @@ class FHECKKSRNS : public FHERNS {
       * @param PInput plaintext modulus of the RLWE input
       * @param order order of the trigonometric Hermite interpolation (1, 2 or 3)
       * @param skd secret key distribution of the cryptocontext
@@ -451,7 +1046,7 @@ index 95b9ff5..15d0672 100644
       * @return the multiplicative depth of the look-up table evaluation
       */
      template <typename VectorDataType>
-@@ -845,14 +863,14 @@ class FHECKKSRNS : public FHERNS {
+@@ -845,14 +903,14 @@ class FHECKKSRNS : public FHERNS {
                                     size_t order, SecretKeyDist skd = SPARSE_TERNARY, uint32_t firstModSize = 60);
  
      /**
@@ -468,7 +1063,7 @@ index 95b9ff5..15d0672 100644
       * @return the multiplicative depth of the look-up table evaluation
       */
      template <typename VectorDataType>
-@@ -862,7 +880,7 @@ class FHECKKSRNS : public FHERNS {
+@@ -862,7 +920,7 @@ class FHECKKSRNS : public FHERNS {
      /**
       * Generates the switching key of sparse secret encapsulation, going from a denser secret to a sparser one.
       * The GHS-style key is generated over Ql*P', where Ql is the bottom basis of the modulus chain and P' the
@@ -477,7 +1072,47 @@ index 95b9ff5..15d0672 100644
       *
       * @param oldPrivateKey the (dense) secret the ciphertexts are currently encrypted under
       * @param newPrivateKey the (sparse) secret to switch to
-@@ -1051,13 +1069,15 @@ class FHECKKSRNS : public FHERNS {
+@@ -903,6 +961,7 @@ class FHECKKSRNS : public FHERNS {
+      */
+     void SetCKKSBootCorrectionFactor(uint32_t cf) override {
+         m_correctionFactor = cf;
++        m_correctionFactorExplicit = true;
+     }
+ 
+     /**
+@@ -999,6 +1058,31 @@ class FHECKKSRNS : public FHERNS {
+     static Ciphertext<DCRTPoly> Conjugate(ConstCiphertext<DCRTPoly> ciphertext,
+                                           const std::map<uint32_t, EvalKey<DCRTPoly>>& evalKeys);
+ 
++    // Two-iteration StC-first bootstrapping is most precise at factor 8 for uniform secrets and 9
++    // (constant + 1) for the sparse family, at every measured configuration. A defaulted factor is lowered to
++    // it for both passes at runtime (no level, no re-encoding); an explicit factor is used unchanged.
++    // Calibrated for messages within the unit range; larger messages calibrate explicitly.
++    static constexpr uint32_t AUTO_ITERATION_CORRECTION_FACTOR = 8;
++
++    // FIDESlib: the two-iteration lowering of a defaulted StC-first correction factor, fixed at setup, so that the
++    // GPU applies exactly what EvalBootstrapStCFirst does: the lowered correction and the cap on the error scaling.
++    struct StCFirstAutoIteration {
++        uint32_t correction      = static_cast<uint32_t>(-1);  // -1: the factor is explicit and nothing is lowered
++        uint32_t precisionCap    = 0;
++        bool adaptive            = false;
++        int32_t precisionOffset  = 0;
++        uint32_t CapPrecision(uint32_t precision) const {
++            uint32_t capped = std::min(precision, precisionCap);
++            if (adaptive)
++                capped = std::min(capped, static_cast<uint32_t>(std::max<int32_t>(
++                                                  static_cast<int32_t>(precision) + precisionOffset, 1)));
++            return capped;
++        }
++    };
++
++    StCFirstAutoIteration GetStCFirstAutoIteration(const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams,
++                                                   uint32_t ringDim, uint32_t slots) const;
++
+   private:
+     CKKSBootstrapPrecom& GetBootPrecom(uint32_t slots) const {
+         auto pair = m_bootPrecomMap.find(slots);
+@@ -1051,22 +1135,26 @@ class FHECKKSRNS : public FHERNS {
      /**
       * Raises the modulus of a depleted ciphertext (bottom level, noise degree 1) to the raised basis, i.e.,
       * extends its bottom RNS limbs (a single prime, or compositeDegree primes for composite scaling) to
@@ -495,7 +1130,29 @@ index 95b9ff5..15d0672 100644
  
      /**
       * The function-independent part of FE functional bootstrapping: SlotsToCoeffs, modulus raise,
-@@ -1128,12 +1148,16 @@ class FHECKKSRNS : public FHERNS {
+      * CoeffsToSlots and the complex exponential.
+      *
+      * @param ciphertext input ciphertext, with slot values in [-1/2, 1/2)
+-     * @return a ciphertext of exp(2*Pi*i*t), t = mu/2 being the half-period embedding of the message
++     * @return the ciphertexts of exp(2*Pi*i*t), t = mu/2 being the half-period embedding of the message: one for
++     * CKKSDataType REAL, and two for COMPLEX (the real and imaginary parts of the message, each moved to the real
++     * part of its own ciphertext)
+      */
+-    Ciphertext<DCRTPoly> EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly>& ciphertext) const;
++    std::vector<Ciphertext<DCRTPoly>> EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly>& ciphertext) const;
+ 
+     /**
+      * Twice the real part of an evaluated Fourier series, obtained by adding its conjugate to it.
+@@ -1105,7 +1193,7 @@ class FHECKKSRNS : public FHERNS {
+                               uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                               const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                               const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot = 0,
+-                              uint32_t depthLeveledComputation = 0, size_t order = 1);
++                              uint32_t depthLeveledComputation = 0, size_t order = 1, uint32_t numValues = 0);
+ 
+     template <typename VectorDataType>
+     Ciphertext<DCRTPoly> EvalHermiteTrigSeriesInternal(ConstCiphertext<DCRTPoly>& ciphertext,
+@@ -1128,12 +1216,16 @@ class FHECKKSRNS : public FHERNS {
  
      // upper bounds for the number of overflows in the sparse secret cases; the failure probability depends only on
      // K and on the Hamming weight h of the sparse secret (equation (1) of https://eprint.iacr.org/2022/024)
@@ -516,7 +1173,82 @@ index 95b9ff5..15d0672 100644
      static constexpr uint32_t K_SPARSE_ENCAPSULATED = 16;
  
      // upper bounds for the number of overflows in the uniform ternary secret case; used for all scaling techniques,
-@@ -1185,7 +1209,7 @@ class FHECKKSRNS : public FHERNS {
+@@ -1168,6 +1260,74 @@ class FHECKKSRNS : public FHERNS {
+      */
+     static double GetModRaiseOverflowBound(const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams,
+                                            double uniformK);
++
++    // In the bootstrapping variants that run SlotsToCoeffs first (StC-first regular bootstrapping and FE functional
++    // bootstrapping), SlotsToCoeffs ends on the bottom compositeDegree towers, the only ones the modulus raise uses,
++    // so its last rescale also brings the message down to the raising level and no separate scaling adjustment
++    // (and no level for it) is needed before ModRaise. The adjustment is folded into the SlotsToCoeffs matrix:
++    // the correction 2^-c of regular bootstrapping and, for the FLEXIBLE* and COMPOSITE* techniques, the ratio
++    // between the scaling factor of the raised level and the one the last rescale yields, which is fixed by the
++    // moduli.
++
++    // Scaling factors around the last rescale of SlotsToCoeffs in the StC-first variants
++    struct StCFirstRaiseScaling {
++        double stcSF;          // scaling factor of the SlotsToCoeffs output before its last rescale (noise degree 2)
++        double droppedModuli;  // product of the moduli dropped by that rescale
++        double targetSF;       // scaling factor of the raised level
++    };
++
++    /**
++     * Returns the scaling factors around the last rescale of SlotsToCoeffs in the StC-first variants for the
++     * FLEXIBLE* and COMPOSITE* scaling techniques.
++     *
++     * @param cryptoParams the CKKS crypto parameters
++     * @return the scaling factors
++     */
++    static StCFirstRaiseScaling GetStCFirstRaiseScaling(const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams);
++
++    /**
++     * Returns the factor folded into the SlotsToCoeffs matrix of the StC-first variants: 2^-correction times, for
++     * the FLEXIBLE* and COMPOSITE* techniques, targetSF * droppedModuli / stcSF (see GetStCFirstRaiseScaling).
++     *
++     * @param cryptoParams the CKKS crypto parameters
++     * @param correction the exponent of the correction 2^-correction applied before ModRaise
++     * @return the factor
++     */
++    static double GetStCFirstDecodingScale(const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams,
++                                           uint32_t correction);
++
++    /**
++     * Returns the exponent c of the correction 2^-c that regular bootstrapping applies before ModRaise: the
++     * correction factor minus log2(q0 / scaling factor), or 0 if the latter is larger.
++     *
++     * @param cryptoParams the CKKS crypto parameters
++     * @return the exponent of the correction
++     */
++    uint32_t GetBootstrapCorrection(const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams) const;
++
++    /**
++     * Checks that the input of an StC-first variant, brought to the level SlotsToCoeffs expects, is at the scaling
++     * factor of that level (FLEXIBLE* and COMPOSITE* only), since the scaling factor that reaches ModRaise is fixed
++     * at setup.
++     *
++     * @param ciphertext the input at the level SlotsToCoeffs expects
++     */
++    static void CheckStCFirstInputScalingFactor(ConstCiphertext<DCRTPoly>& ciphertext);
++
++    /**
++     * Performs the last rescale of SlotsToCoeffs in the StC-first variants, which lands on the raising towers, and
++     * sets the scaling factor of the raised level for the FLEXIBLE* and COMPOSITE* techniques.
++     *
++     * @param ciphertext the SlotsToCoeffs output
++     */
++    static void RescaleStCFirstOutputInPlace(Ciphertext<DCRTPoly>& ciphertext);
++
++    // Relative tolerance for the scaling factor of the input to the StC-first variants, which is fixed at setup.
++    // A relative deviation d scales the message by 1 + d (the argument of the evaluated function in FE functional
++    // bootstrapping). FLEXIBLEAUTO tracks the scaling factor of every level exactly; composite scaling deviates by
++    // about 2^-37 (degree 2) to 2^-33 (degree 3) per bootstrapping, which this bound of about 2^-30 accepts without
++    // a measurable loss.
++    static constexpr double STC_FIRST_SCALING_FACTOR_TOLERANCE = 1e-9;
+     // number of double-angle iterations in CKKS bootstrapping. Must be static because it is used in a static function.
+     static constexpr uint32_t R_UNIFORM = 6;
+     // number of double-angle iterations in CKKS bootstrapping. Must be static because it is used in a static function.
+@@ -1185,7 +1345,7 @@ class FHECKKSRNS : public FHERNS {
      // function.
      // for SPARSE_TERNARY secret key distribution (K_SPARSE)
      static const uint32_t R_func_28_double_48 = 3;
@@ -525,7 +1257,7 @@ index 95b9ff5..15d0672 100644
      static const uint32_t R_func_16_double_23 = 4;
      // for UNIFORM_TERNARY secret key distribution (K_UNIFORM_FEFBT)
      static const uint32_t R_func_696_double_27 = 9;
-@@ -1526,6 +1550,12 @@ class FHECKKSRNS : public FHERNS {
+@@ -1526,6 +1686,12 @@ class FHECKKSRNS : public FHERNS {
              std::complex<double>(0, 7.211314011213e-11),  std::complex<double>(0, 4.426391086890e-11)};
  };
  
@@ -624,6 +1356,26 @@ index 5ff3db6..7b6e0d7 100644
  
      /////////////////////////////////////
      // SERIALIZATION
+diff --git a/src/pke/include/scheme/gen-cryptocontext-params.h b/src/pke/include/scheme/gen-cryptocontext-params.h
+index 63edbcc..0362df0 100644
+--- a/src/pke/include/scheme/gen-cryptocontext-params.h
++++ b/src/pke/include/scheme/gen-cryptocontext-params.h
+@@ -144,11 +144,10 @@ class Params {
+     // multiplicative depth
+     uint32_t multiplicativeDepth;
+ 
+-    // security level:
+-    // We use the values from the security standard  at
+-    // http://homomorphicencryption.org/wp-content/uploads/2018/11/HomomorphicEncryptionStandardv1.1.pdf
+-    // For given ring dimension and security level we have
+-    // upper bound of possible highest modulus (Q for BV or P*Q for HYBRID)
++    // security level: the table that bounds the highest modulus (Q for BV or P*Q for HYBRID) for a ring dimension.
++    // HEORG24_* (recommended): Security Guidelines for Implementing Homomorphic Encryption, https://cic.iacr.org/p/1/4/26;
++    // HE_SPARSE_H192_128: sparse secrets of Hamming weight 192 (SPARSE_TERNARY, SPARSE_ENCAPSULATED);
++    // HEStd_*: Homomorphic Encryption Standard v1.1 (2018), kept for backward compatibility. See lattice/stdlatticeparms.h
+     SecurityLevel securityLevel;
+ 
+     // ring dimension N of the scheme : the ring is Z_Q[x] / (X^N+1)
 diff --git a/src/pke/include/schemebase/base-advancedshe.h b/src/pke/include/schemebase/base-advancedshe.h
 index 5e32ea7..a505ef6 100644
 --- a/src/pke/include/schemebase/base-advancedshe.h
@@ -706,7 +1458,7 @@ index 1a4992c..0e05afb 100644
      EncodingParams m_encodingParams;
  };
 diff --git a/src/pke/include/schemebase/base-fhe.h b/src/pke/include/schemebase/base-fhe.h
-index b96bbbf..cb0cc6e 100644
+index b96bbbf..d0165ce 100644
 --- a/src/pke/include/schemebase/base-fhe.h
 +++ b/src/pke/include/schemebase/base-fhe.h
 @@ -107,7 +107,7 @@ class FHEBase {
@@ -715,6 +1467,52 @@ index b96bbbf..cb0cc6e 100644
                                      std::vector<uint32_t> dim1, uint32_t slots, uint32_t correctionFactor,
 -                                    bool precompute, bool BTSlotsEncoding) {
 +                                    bool precompute, bool BTSlotsEncoding, uint32_t modevallevels = -1) {
+         OPENFHE_THROW(NOT_SUPPORTED_SIMPLE_ERROR);
+     }
+ 
+@@ -203,7 +203,8 @@ class FHEBase {
+     /**
+      * Refreshes a ciphertext and evaluates a function on it in one pass, by evaluating the Fourier
+      * extension of the function over the bootstrapped message. The input slot values must lie in
+-     * [-1/2, 1/2) and the result is real-valued. Supported only in CKKS.
++     * [-1/2, 1/2); for CKKSDataType COMPLEX the function is applied to the real and imaginary parts
++     * separately. Supported only in CKKS.
+      *
+      * @param ciphertext the input ciphertext, with slot values in [-1/2, 1/2).
+      * @param coefficients Fourier coefficients c_j of the target function, c_0 first.
+@@ -266,12 +267,16 @@ class FHEBase {
+      * @param depthLeveledComputation depth of the leveled computation applied between
+      * EvalFBTNoDecoding (or EvalMVBNoDecoding) and EvalHomDecoding.
+      * @param order order of the trigonometric Hermite interpolation (1, 2 or 3).
++     * @param numValues number of values encrypted in the RLWE input (0 = as many as the slots hold: N for
++     * full packing, numSlots for sparse packing). With full packing, more than N/2 values occupy both
++     * coefficient halves (two ciphertexts are processed) and N/2 values the lower half (one ciphertext),
++     * independently of the CKKS data type (see CryptoContextImpl::EvalFBTSetup for when COMPLEX is needed).
+      */
+     virtual void EvalFBTSetup(const CryptoContextImpl<Element>& cc, const std::vector<std::complex<double>>& coeffs,
+                               uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                               const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                               const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot = 0,
+-                              uint32_t depthLeveledComputation = 0, size_t order = 1) {
++                              uint32_t depthLeveledComputation = 0, size_t order = 1, uint32_t numValues = 0) {
+         OPENFHE_THROW(NOT_SUPPORTED_SIMPLE_ERROR);
+     }
+     /**
+@@ -296,12 +301,16 @@ class FHEBase {
+      * @param depthLeveledComputation depth of the leveled computation applied between
+      * EvalFBTNoDecoding (or EvalMVBNoDecoding) and EvalHomDecoding.
+      * @param order order of the trigonometric Hermite interpolation (1, 2 or 3).
++     * @param numValues number of values encrypted in the RLWE input (0 = as many as the slots hold: N for
++     * full packing, numSlots for sparse packing). With full packing, more than N/2 values occupy both
++     * coefficient halves (two ciphertexts are processed) and N/2 values the lower half (one ciphertext),
++     * independently of the CKKS data type (see CryptoContextImpl::EvalFBTSetup for when COMPLEX is needed).
+      */
+     virtual void EvalFBTSetup(const CryptoContextImpl<Element>& cc, const std::vector<int64_t>& coeffs,
+                               uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                               const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                               const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot = 0,
+-                              uint32_t depthLeveledComputation = 0, size_t order = 1) {
++                              uint32_t depthLeveledComputation = 0, size_t order = 1, uint32_t numValues = 0) {
          OPENFHE_THROW(NOT_SUPPORTED_SIMPLE_ERROR);
      }
  
@@ -772,7 +1570,7 @@ index a7045b4..8c7b660 100644
      }
  
 diff --git a/src/pke/include/schemebase/base-scheme.h b/src/pke/include/schemebase/base-scheme.h
-index 88d4a0d..9172c1d 100644
+index 88d4a0d..4bea386 100644
 --- a/src/pke/include/schemebase/base-scheme.h
 +++ b/src/pke/include/schemebase/base-scheme.h
 @@ -716,24 +716,27 @@ class SchemeBase {
@@ -852,6 +1650,19 @@ index 88d4a0d..9172c1d 100644
      }
  
      // Cache teardown is best-effort and must stay noexcept: a scheme that never enabled the
+@@ -1547,10 +1554,10 @@ class SchemeBase {
+                       uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                       const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                       const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot = 0,
+-                      uint32_t depthLeveledComputation = 0, size_t order = 1) {
++                      uint32_t depthLeveledComputation = 0, size_t order = 1, uint32_t numValues = 0) {
+         VerifyFHEEnabled(__func__);
+         m_FHE->EvalFBTSetup(cc, coeffs, numSlots, PIn, POut, Bigq, pubKey, dim1, levelBudget, lvlsAfterBoot,
+-                            depthLeveledComputation, order);
++                            depthLeveledComputation, order, numValues);
+     }
+ 
+     template <typename VectorDataType>
 @@ -1959,7 +1966,10 @@ class SchemeBase {
      /** threshold key generation and decryption; set by Enable(MULTIPARTY) */
      std::shared_ptr<MultipartyBase<Element>> m_Multiparty;
@@ -863,6 +1674,20 @@ index 88d4a0d..9172c1d 100644
      /** CKKS <-> FHEW scheme switching; set by Enable(SCHEMESWITCH) */
      std::shared_ptr<FHEBase<Element>> m_SchemeSwitch;
  
+diff --git a/src/pke/include/schemebase/rlwe-cryptoparameters.h b/src/pke/include/schemebase/rlwe-cryptoparameters.h
+index bc55e73..ce071ff 100644
+--- a/src/pke/include/schemebase/rlwe-cryptoparameters.h
++++ b/src/pke/include/schemebase/rlwe-cryptoparameters.h
+@@ -545,7 +545,8 @@ class CryptoParametersRLWE : public CryptoParametersBase<Element> {
+     /// specifies whether the secret polynomials are generated from discrete
+     /// Gaussian distribution or ternary distribution with the norm of unity
+     SecretKeyDist m_secretKeyDist = GAUSSIAN;
+-    /// Security level according in the HomomorphicEncryption.org standard
++    /// Security level according to the HomomorphicEncryption.org standard (HEStd_*) or the
++    /// Security Guidelines for Implementing Homomorphic Encryption (HEORG24_*, HE_SPARSE_*)
+     SecurityLevel m_stdLevel = HEStd_NotSet;
+ 
+     /// m_dgg gets the same default value as m_distributionParameter does
 diff --git a/src/pke/lib/cryptocontext.cpp b/src/pke/lib/cryptocontext.cpp
 index b338e5e..6bb123b 100644
 --- a/src/pke/lib/cryptocontext.cpp
@@ -891,6 +1716,30 @@ index cabda18..c98b932 100644
      }
  
      const std::vector<DCRTPoly>& pk = publicKey->GetPublicElements();
+diff --git a/src/pke/lib/scheme/bfvrns/bfvrns-parametergeneration.cpp b/src/pke/lib/scheme/bfvrns/bfvrns-parametergeneration.cpp
+index 97e38cf..14aef4b 100644
+--- a/src/pke/lib/scheme/bfvrns/bfvrns-parametergeneration.cpp
++++ b/src/pke/lib/scheme/bfvrns/bfvrns-parametergeneration.cpp
+@@ -89,18 +89,16 @@ bool ParameterGenerationBFVRNS::ParamsGenBFVRNSInternal(std::shared_ptr<CryptoPa
+     // Bound of the key polynomial
+     double Bkey = 0;
+ 
+-    DistributionType distType;
++    DistributionType distType = StdLatticeParm::GetDistributionType(cryptoParamsBFVRNS->GetSecretKeyDist(), stdLevel);
+ 
+     uint32_t thresholdParties = cryptoParamsBFVRNS->GetThresholdNumOfParties();
+     // supports both discrete Gaussian (GAUSSIAN) and ternary uniform distribution
+     // (UNIFORM_TERNARY) cases
+     if (cryptoParamsBFVRNS->GetSecretKeyDist() == GAUSSIAN) {
+         Bkey = std::sqrt(thresholdParties) * Berr;
+-        distType = HEStd_error;
+     } else {
+         // Bkey set to thresholdParties * 1 for ternary distribution
+         Bkey = thresholdParties;
+-        distType = HEStd_ternary;
+     }
+ 
+     // expansion factor delta for a multiplication of a Gaussian polynomial by a random polynomial
 diff --git a/src/pke/lib/scheme/bfvrns/bfvrns-pke.cpp b/src/pke/lib/scheme/bfvrns/bfvrns-pke.cpp
 index 095d97c..649defc 100644
 --- a/src/pke/lib/scheme/bfvrns/bfvrns-pke.cpp
@@ -904,6 +1753,33 @@ index 095d97c..649defc 100644
      }
  
      // Public Key Generation
+diff --git a/src/pke/lib/scheme/bgvrns/bgvrns-parametergeneration.cpp b/src/pke/lib/scheme/bgvrns/bgvrns-parametergeneration.cpp
+index 7781a2d..af0e4a5 100644
+--- a/src/pke/lib/scheme/bgvrns/bgvrns-parametergeneration.cpp
++++ b/src/pke/lib/scheme/bgvrns/bgvrns-parametergeneration.cpp
+@@ -54,11 +54,9 @@ uint32_t ParameterGenerationBGVRNS::computeRingDimension(
+         uint32_t cyclOrder) const {
+     const auto cryptoParamsBGVRNS = std::dynamic_pointer_cast<CryptoParametersBGVRNS>(cryptoParams);
+ 
+-    // GAUSSIAN security constraint
+-    DistributionType distType = (cryptoParamsBGVRNS->GetSecretKeyDist() == GAUSSIAN) ? HEStd_error : HEStd_ternary;
+-
+     // HE Standards compliance logic/check
+     SecurityLevel stdLevel = cryptoParamsBGVRNS->GetStdLevel();
++    DistributionType distType = StdLatticeParm::GetDistributionType(cryptoParamsBGVRNS->GetSecretKeyDist(), stdLevel);
+ 
+     uint32_t ringDimension = cyclOrder / 2;
+ 
+@@ -633,7 +631,8 @@ bool ParameterGenerationBGVRNS::ParamsGenBGVRNSInternal(std::shared_ptr<CryptoPa
+             logActualQ = cryptoParamsBGVRNS->GetElementParams()->GetModulus().GetMSB();
+         }
+ 
+-        DistributionType distType = (cryptoParamsBGVRNS->GetSecretKeyDist() == GAUSSIAN) ? HEStd_error : HEStd_ternary;
++        DistributionType distType =
++                StdLatticeParm::GetDistributionType(cryptoParamsBGVRNS->GetSecretKeyDist(), stdLevel);
+         uint32_t nActual = StdLatticeParm::FindRingDim(distType, stdLevel, logActualQ);
+ 
+         if (n < nActual) {
 diff --git a/src/pke/lib/scheme/ckksrns/ckksrns-advancedshe.cpp b/src/pke/lib/scheme/ckksrns/ckksrns-advancedshe.cpp
 index eabf3a2..bb4a4e7 100644
 --- a/src/pke/lib/scheme/ckksrns/ckksrns-advancedshe.cpp
@@ -1102,10 +1978,38 @@ index 44651bb..fcd2ea7 100644
          // for compositeDegree > 1 the Ql -> P' switch reuses the modulus-raise tables, which are only
          // precomputed when the chain is longer than the bottom level
 diff --git a/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp b/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp
-index 6d1ff13..ff80a7b 100644
+index 6d1ff13..7f4aa0e 100644
 --- a/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp
 +++ b/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp
-@@ -93,10 +93,54 @@ double RatioToDouble(const lbcrypto::BigInteger& num, const lbcrypto::BigInteger
+@@ -77,6 +77,27 @@ double GetBigModulus(const std::shared_ptr<lbcrypto::CryptoParametersCKKSRNS>& c
+     return qDouble;
+ }
+ 
++// Noise floor B of the one-iteration precision tent p1(cf) = min(2*cf + A, B - cf), fitted at
++// N = 2^13..2^17 (refit with ckks-bootstrapping-precision.cpp); inputs outside the fitted range are
++// held at its boundary instead of extrapolating.
++double EstimateBootstrapNoiseFloor(const std::shared_ptr<lbcrypto::CryptoParametersCKKSRNS>& cryptoParams,
++                                   uint32_t ringDim, uint32_t slots, bool stcFirst) {
++    const auto st = cryptoParams->GetScalingTechnique();
++    const auto skd = cryptoParams->GetSecretKeyDist();
++    const double logN = std::clamp(std::log2(static_cast<double>(ringDim)), 12.0, 17.0);
++    double B = 64.8 - 2.27 * logN - 0.32 * std::log2(static_cast<double>(std::max<uint32_t>(slots, 1)));
++    if (stcFirst)
++        B += 4.8;
++    if (st == lbcrypto::FIXEDMANUAL || st == lbcrypto::FIXEDAUTO)
++        B -= 5.3;
++    if (skd == lbcrypto::SPARSE_TERNARY)
++        B += 3.5;
++    else if (skd == lbcrypto::SPARSE_ENCAPSULATED || skd == lbcrypto::HYBRID_TERNARY)
++        B += 4.9;
++    B += 1.10 * (std::clamp(static_cast<double>(cryptoParams->GetPlaintextModulus()), 50.0, 59.0) - 59.0);
++    return B;
++}
++
+ // num/den as a double, without forming an intermediate that overflows the exponent range: both operands
+ // are shifted down to 53 bits (so each converts exactly) and the shift is restored with ldexp.
+ double RatioToDouble(const lbcrypto::BigInteger& num, const lbcrypto::BigInteger& den) {
+@@ -93,10 +114,55 @@ double RatioToDouble(const lbcrypto::BigInteger& num, const lbcrypto::BigInteger
  namespace lbcrypto {
  
  namespace {
@@ -1137,7 +2041,8 @@ index 6d1ff13..ff80a7b 100644
 +// (compositeDegree towers per level) can hold the CoeffsToSlots and SlotsToCoeffs precomputations. CoeffsToSlots
 +// is evaluated right after the modulus raise and has to leave at least one level for the approximate modular
 +// reduction. SlotsToCoeffs is evaluated either at the end of the bootstrapping, which then needs depthBT levels
-+// in total (ModRaise-first), or on the input before the modulus raise, which keeps two levels for it (StC-first).
++// in total (ModRaise-first), or on the input before the modulus raise, ending on the towers the raise starts
++// from, which keeps one level for it (StC-first).
 +void CheckBootstrapChainLength(uint32_t L0, uint32_t compositeDegree, uint32_t lvlbEnc, uint32_t lvlbDec, bool stcFirst,
 +                               uint32_t depthBT,
 +                               const std::string& depthRemedy =
@@ -1151,7 +2056,7 @@ index 6d1ff13..ff80a7b 100644
 +                      std::to_string(availableDepth) +
 +                      "). Increase the multiplicative depth or reduce the level budget.");
 +    if (stcFirst) {
-+        if (compositeDegree * (lvlbDec + 2) > L0)
++        if (compositeDegree * (lvlbDec + 1) > L0)
 +            OPENFHE_THROW("The SlotsToCoeffs level budget (" + std::to_string(lvlbDec) +
 +                          ") is too large for the multiplicative depth supported by the modulus chain (" +
 +                          std::to_string(availableDepth) +
@@ -1163,7 +2068,7 @@ index 6d1ff13..ff80a7b 100644
  }
  }  // namespace
  
-@@ -108,8 +152,11 @@ double FHECKKSRNS::GetModRaiseOverflowBound(const std::shared_ptr<CryptoParamete
+@@ -108,8 +174,11 @@ double FHECKKSRNS::GetModRaiseOverflowBound(const std::shared_ptr<CryptoParamete
          case SPARSE_TERNARY:
              return K_SPARSE;
          case SPARSE_ENCAPSULATED:
@@ -1177,7 +2082,7 @@ index 6d1ff13..ff80a7b 100644
                             K_SPARSE :
                             K_SPARSE_ENCAPSULATED;
          default:
-@@ -177,7 +224,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalHornerGiantRotate(ConstCiphertext<DCRTPoly>
+@@ -177,7 +246,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalHornerGiantRotate(ConstCiphertext<DCRTPoly>
  
  void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::vector<uint32_t> levelBudget,
                                      std::vector<uint32_t> dim1, uint32_t numSlots, uint32_t correctionFactor,
@@ -1186,20 +2091,46 @@ index 6d1ff13..ff80a7b 100644
      const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(cc.GetCryptoParameters());
  
      if (cryptoParams->GetKeySwitchTechnique() != HYBRID)
-@@ -210,12 +257,6 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
+@@ -192,29 +261,18 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
+ 
+     // Set correction factor by default, if it is not already set.
+     if (correctionFactor == 0) {
+-        auto st = cryptoParams->GetScalingTechnique();
+-        if (st == FLEXIBLEAUTO || st == FLEXIBLEAUTOEXT || st == COMPOSITESCALINGAUTO || st == COMPOSITESCALINGMANUAL) {
+-            // The default correction factors chosen yielded the best precision in our experiments.
+-            // We chose the best fit line from our experiments by running ckks-bootstrapping-precision.cpp.
+-            // The spreadsheet with our experiments is here:
+-            // https://docs.google.com/spreadsheets/d/1p6-ZG9rBEE9SrkKIt0JjU1aJiYHevzblKOTuhLFW27U
+-            uint32_t tmp = BTSlotsEncoding ? std::round(-0.1887 * (2 * std::log2(M / 2) + std::log2(slots)) + 19.763) :
+-                                             std::round(-0.2419 * (2 * std::log2(M / 2) + std::log2(slots)) + 19.081);
+-            m_correctionFactor = std::clamp<uint32_t>(tmp, 7, 14);
+-        } else {
+-            uint32_t tmp = BTSlotsEncoding ? std::round(-0.0645 * (2 * std::log2(M / 2) + std::log2(slots)) + 13.855) :
+-                                             std::round(-0.1516 * (2 * std::log2(M / 2) + std::log2(slots)) + 14.284);
+-            m_correctionFactor = std::clamp<uint32_t>(tmp, 6, 13);
+-        }
++        // the crossing of the precision tent (see EstimateBootstrapNoiseFloor), biased up half a unit since
++        // a factor below the optimum costs double; factors under deg are rejected at evaluation
++        const double B = EstimateBootstrapNoiseFloor(cryptoParams, M / 2, slots, BTSlotsEncoding);
++        const double A = BTSlotsEncoding ? -0.7 : 0.3;
++        const int32_t deg = std::round(std::log2(GetBigModulus(cryptoParams)) - cryptoParams->GetPlaintextModulus());
++        const uint32_t crossing = static_cast<uint32_t>(std::round((B - A) / 3 + 0.5));
++        m_correctionFactor =
++                std::max(std::clamp<uint32_t>(crossing, 6, 15), static_cast<uint32_t>(std::max<int32_t>(deg, 0)));
+     } else {
          m_correctionFactor = correctionFactor;
      }
- 
+-
 -    m_bootPrecomMap[slots] = std::make_shared<CKKSBootstrapPrecom>();
 -    auto& precom = m_bootPrecomMap[slots];
 -    precom->m_slots = slots;
 -    precom->BTSlotsEncoding = BTSlotsEncoding;
 -    precom->m_variant = CKKSBootstrapPrecom::BOOTSTRAP;
--
++    m_correctionFactorExplicit = (correctionFactor != 0);
+ 
      // even for the case of a single slot we need one level for rescaling
      uint32_t logSlots = (slots < 3) ? 1 : std::log2(slots);
- 
-@@ -239,8 +280,30 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
+@@ -239,8 +297,30 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
          newBudget1 = 1;
      }
  
@@ -1232,7 +2163,7 @@ index 6d1ff13..ff80a7b 100644
  
      if (precompute) {
          uint32_t m = 4 * slots;
-@@ -269,8 +332,6 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
+@@ -269,8 +349,6 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
  
          double k = GetModRaiseOverflowBound(cryptoParams, K_UNIFORM);
  
@@ -1241,7 +2172,7 @@ index 6d1ff13..ff80a7b 100644
          double qDouble = GetBigModulus(cryptoParams);
          double factor = std::ldexp(1.0, static_cast<int>(std::round(std::log2(qDouble))));
          // For composite scaling, capture the (inexact) overflow normalization SF0/qDouble as a coefficient
-@@ -297,19 +358,38 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
+@@ -297,19 +375,42 @@ void FHECKKSRNS::EvalBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc, std::
          double scaleEnc = ((compositeDegree > 1) ? pre / post : pre) / k;
          double scaleDec = 1.0 / pre;
  
@@ -1270,7 +2201,12 @@ index 6d1ff13..ff80a7b 100644
 +        }
          uint32_t lDec;
          if (precom->BTSlotsEncoding) {
-             lDec = (2 + (st == FLEXIBLEAUTOEXT)) * compositeDegree;
+-            lDec = (2 + (st == FLEXIBLEAUTOEXT)) * compositeDegree;
++            // SlotsToCoeffs ends on the towers the modulus raise starts from, with the correction folded in (see
++            // GetStCFirstDecodingScale)
++            lDec = compositeDegree;
++            precom->m_foldedCorrection = GetBootstrapCorrection(cryptoParams);
++            scaleDec *= GetStCFirstDecodingScale(cryptoParams, precom->m_foldedCorrection);
          } else {
 -            uint32_t depthBT = GetModDepthInternal(cryptoParams->GetSecretKeyDist()) + precom->m_paramsEnc.lvlb +
 -                               precom->m_paramsDec.lvlb;
@@ -1289,7 +2225,7 @@ index 6d1ff13..ff80a7b 100644
          }
  
          bool isLTBootstrap = (precom->m_paramsEnc.lvlb == 1) && (precom->m_paramsDec.lvlb == 1);
-@@ -378,7 +458,7 @@ std::shared_ptr<std::map<uint32_t, EvalKey<DCRTPoly>>> FHECKKSRNS::EvalBootstrap
+@@ -378,7 +479,7 @@ std::shared_ptr<std::map<uint32_t, EvalKey<DCRTPoly>>> FHECKKSRNS::EvalBootstrap
  
      (*evalKeys)[M - 1] = ConjugateKeyGen(privateKey);
  
@@ -1298,7 +2234,7 @@ index 6d1ff13..ff80a7b 100644
          // sparse key used for the modraising step (Hamming weight 32, or 64 for bottom moduli above 60 bits)
          DCRTPoly::TugType tug;
          auto skNew = std::make_shared<PrivateKeyImpl<DCRTPoly>>(cc);
-@@ -410,7 +490,7 @@ std::vector<uint32_t> FHECKKSRNS::EvalBootstrapKeyMapIndices(const CryptoContext
+@@ -410,7 +511,7 @@ std::vector<uint32_t> FHECKKSRNS::EvalBootstrapKeyMapIndices(const CryptoContext
  
      indexList.insert(M - 1);
  
@@ -1307,7 +2243,7 @@ index 6d1ff13..ff80a7b 100644
          indexList.insert(M - 2);
          indexList.insert(M - 4);
      }
-@@ -494,15 +574,12 @@ void FHECKKSRNS::EvalBootstrapPrecompute(const CryptoContextImpl<DCRTPoly>& cc,
+@@ -494,13 +595,18 @@ void FHECKKSRNS::EvalBootstrapPrecompute(const CryptoContextImpl<DCRTPoly>& cc,
      auto st = cryptoParams->GetScalingTechnique();
      uint32_t L0 = cryptoParams->GetElementParams()->GetParams().size() - (st == FLEXIBLEAUTOEXT);
  
@@ -1315,20 +2251,21 @@ index 6d1ff13..ff80a7b 100644
 +    CheckBootstrapChainLength(L0, compositeDegree, p.m_paramsEnc.lvlb, p.m_paramsDec.lvlb, p.BTSlotsEncoding, depthBT);
 +
      uint32_t lEnc = L0 - compositeDegree * (p.m_paramsEnc.lvlb + 1);
--    uint32_t lDec;
--    if (p.BTSlotsEncoding) {
+     uint32_t lDec;
+     if (p.BTSlotsEncoding) {
 -        lDec = (2 + (st == FLEXIBLEAUTOEXT)) * compositeDegree;
--    } else {
++        // SlotsToCoeffs ends on the towers the modulus raise starts from, with the correction folded in (see
++        // GetStCFirstDecodingScale)
++        lDec = compositeDegree;
++        p.m_foldedCorrection = GetBootstrapCorrection(cryptoParams);
++        scaleDec *= GetStCFirstDecodingScale(cryptoParams, p.m_foldedCorrection);
+     } else {
 -        uint32_t depthBT =
 -                GetModDepthInternal(cryptoParams->GetSecretKeyDist()) + p.m_paramsEnc.lvlb + p.m_paramsDec.lvlb;
--        lDec = L0 - compositeDegree * depthBT;
--    }
-+    uint32_t lDec =
-+            (p.BTSlotsEncoding) ? (2 + (st == FLEXIBLEAUTOEXT)) * compositeDegree : L0 - compositeDegree * depthBT;
+         lDec = L0 - compositeDegree * depthBT;
+     }
  
-     bool isLTBootstrap = (p.m_paramsEnc.lvlb == 1) && (p.m_paramsDec.lvlb == 1);
- 
-@@ -721,6 +798,107 @@ void FHECKKSRNS::EvalPartialSumInPlace(Ciphertext<DCRTPoly>& ct, uint32_t stride
+@@ -721,6 +827,107 @@ void FHECKKSRNS::EvalPartialSumInPlace(Ciphertext<DCRTPoly>& ct, uint32_t stride
                                cryptoParams->GettModqPrecon());
  }
  
@@ -1436,7 +2373,7 @@ index 6d1ff13..ff80a7b 100644
  Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrap(ConstCiphertext<DCRTPoly>& ciphertext, uint32_t numIterations,
                                                 uint32_t precision) const {
      uint32_t slots = ciphertext->GetSlots();
-@@ -882,7 +1060,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrap(ConstCiphertext<DCRTPoly>& cipher
+@@ -882,7 +1089,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrap(ConstCiphertext<DCRTPoly>& cipher
  
      if (cryptoParams->GetSecretKeyDist() == SPARSE_TERNARY) {
          coefficients = g_coefficientsSparse;
@@ -1445,7 +2382,80 @@ index 6d1ff13..ff80a7b 100644
          // K = 28 (the SPARSE_TERNARY table) for the denser sparse secret (Hamming weight 64: first modulus above
          // 60 bits), K = 16 otherwise
          coefficients = (cryptoParams->GetSparseKSHammingWeight() > 32) ? g_coefficientsSparse :
-@@ -1229,7 +1407,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+@@ -1094,6 +1301,12 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrap(ConstCiphertext<DCRTPoly>& cipher
+ 
+ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>& ciphertext, uint32_t numIterations,
+                                                        uint32_t precision) const {
++    return EvalBootstrapStCFirstInternal(ciphertext, numIterations, precision, static_cast<uint32_t>(-1));
++}
++
++Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirstInternal(ConstCiphertext<DCRTPoly>& ciphertext,
++                                                               uint32_t numIterations, uint32_t precision,
++                                                               uint32_t autoCorrection) const {
+     const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(ciphertext->GetCryptoParameters());
+ 
+     if (cryptoParams->GetKeySwitchTechnique() != HYBRID)
+@@ -1121,11 +1334,24 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+     uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
+ 
+     if (numIterations > 1) {
++        // Two-iteration StC-first bootstrapping is most precise with a correction factor of about
++        // AUTO_ITERATION_CORRECTION_FACTOR, so a defaulted factor is lowered to it for both passes; the lowering
++        // is an integer multiplication at runtime (see RescaleStCFirstOutputInPlace), consuming no level and
++        // re-encoding nothing. An explicit factor is used unchanged.
++        if (autoCorrection == static_cast<uint32_t>(-1)) {
++            const auto autoIteration =
++                    GetStCFirstAutoIteration(cryptoParams, cc->GetRingDimension(), ciphertext->GetSlots());
++            if (autoIteration.correction != static_cast<uint32_t>(-1)) {
++                autoCorrection = autoIteration.correction;
++                precision      = autoIteration.CapPrecision(precision);
++            }
++        }
++
+         // Step 1: Get the input.
+         uint32_t powerOfTwoModulus = 1 << precision;
+ 
+         // Step 3: Bootstrap the initial ciphertext.
+-        auto ctInitialBootstrap = EvalBootstrapStCFirst(ciphertext, numIterations - 1, 0);
++        auto ctInitialBootstrap = EvalBootstrapStCFirstInternal(ciphertext, numIterations - 1, 0, autoCorrection);
+         cc->GetScheme()->ModReduceInternalInPlace(ctInitialBootstrap,
+                                                   compositeDegree * (ctInitialBootstrap->GetNoiseScaleDeg() - 1));
+ 
+@@ -1160,7 +1386,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+         auto ctBootstrappingError = cc->EvalSub(ctBootstrappedScaledDown, ctScaledUp);
+ 
+         // Step 8: Bootstrap the error.
+-        auto ctBootstrappedError = EvalBootstrapStCFirst(ctBootstrappingError, 1, 0);
++        auto ctBootstrappedError = EvalBootstrapStCFirstInternal(ctBootstrappingError, 1, 0, autoCorrection);
+         cc->GetScheme()->ModReduceInternalInPlace(ctBootstrappedError,
+                                                   compositeDegree * (ctBootstrappedError->GetNoiseScaleDeg() - 1));
+ 
+@@ -1200,10 +1426,6 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+                       std::to_string(m_correctionFactor) + "].");
+     }
+ #endif
+-    // For composite scaling, deg may exceed the correction factor (the check above is skipped, since with
+-    // larger composite degrees the first modulus is typically much larger than the scaling factor); in that
+-    // case no correction is applied instead of letting the unsigned subtraction wrap around.
+-    uint32_t correction = (deg < static_cast<int32_t>(m_correctionFactor)) ? m_correctionFactor - deg : 0;
+     double post = std::pow(2, static_cast<double>(deg));
+ 
+     // For FLEXIBLE* the exact power-of-two 1/post is applied here as the shrink before CoeffsToSlots and
+@@ -1222,6 +1444,13 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+     auto N = cc->GetRingDimension();
+     auto& p = GetBootPrecom(slots, CKKSBootstrapPrecom::BOOTSTRAP);
+ 
++    // A defaulted correction factor depends on the slot count and m_correctionFactor holds the last setup's,
++    // so only an explicit user override is read back; otherwise this precomputation's folded default applies,
++    // lowered by the two-iteration caller (autoCorrection, see AUTO_ITERATION_CORRECTION_FACTOR).
++    const uint32_t correction = (autoCorrection != static_cast<uint32_t>(-1)) ? autoCorrection :
++                                m_correctionFactorExplicit                    ? GetBootstrapCorrection(cryptoParams) :
++                                                                                p.m_foldedCorrection;
++
+     // Coefficients of the Chebyshev series interpolating 1/(2 Pi) Sin(2 Pi K x). The overflow bound K
+     // itself is folded into the CoeffsToSlots matrix (see GetModRaiseOverflowBound), so only the exact 1/N
+     // normalization is applied here.
+@@ -1229,7 +1458,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
  
      if (cryptoParams->GetSecretKeyDist() == SPARSE_TERNARY) {
          coefficients = g_coefficientsSparse;
@@ -1454,7 +2464,53 @@ index 6d1ff13..ff80a7b 100644
          // K = 28 (the SPARSE_TERNARY table) for the denser sparse secret (Hamming weight 64: first modulus above
          // 60 bits), K = 16 otherwise
          coefficients = (cryptoParams->GetSparseKSHammingWeight() > 32) ? g_coefficientsSparse :
-@@ -1457,12 +1635,6 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
+@@ -1250,10 +1479,9 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+     // Only work with the minimum number of required levels.
+     auto ctxtDepleted = ciphertext->Clone();
+ 
+-    // The SlotsToCoeffs matrix is encoded for an input with compositeDegree * (lvlb + 2) towers
++    // The SlotsToCoeffs matrix is encoded for an input with compositeDegree * (lvlb + 1) towers
+     // remaining (lDec in EvalBootstrapSetup), so each level below costs compositeDegree towers.
+-    // FLEXIBLEAUTOEXT (one extra tower) and composite scaling are mutually exclusive.
+-    auto expectedLevel = L0 - compositeDegree * (p.m_paramsDec.lvlb + 2) - (st == FLEXIBLEAUTOEXT);
++    auto expectedLevel = L0 - compositeDegree * (p.m_paramsDec.lvlb + 1);
+ 
+     if (ctxtDepleted->GetLevel() + compositeDegree * (ctxtDepleted->GetNoiseScaleDeg() - 1) > expectedLevel) {
+         OPENFHE_THROW("Not enough levels to perform Bootstrapping.");
+@@ -1287,6 +1515,8 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+             ctxtDepleted->SetScalingFactor(targetScf);
+         }
+     }
++    // an input with more levels than needed is brought to the scaling factor of the expected level above
++    CheckStCFirstInputScalingFactor(ctxtDepleted);
+ 
+     Ciphertext<DCRTPoly> ctxtEnc;
+ #ifdef BOOTSTRAPTIMING
+@@ -1324,9 +1554,20 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapStCFirst(ConstCiphertext<DCRTPoly>
+     // Increasing the modulus
+ 
+     auto raised = ctxtDepleted->Clone();
+-    algo->ModReduceInternalInPlace(raised, compositeDegree * (raised->GetNoiseScaleDeg() - 1));
+-    uint32_t lvl = cryptoParams->GetScalingTechnique() != FLEXIBLEAUTOEXT ? 0 : 1;
+-    AdjustCiphertext(raised, std::pow(2, -static_cast<int32_t>(correction)), lvl);
++    // the last rescale of SlotsToCoeffs lands on the raising towers, with the correction 2^-c and, for the
++    // FLEXIBLE* and COMPOSITE* techniques, the exact scaling factor of the raised level folded in
++    RescaleStCFirstOutputInPlace(raised);
++
++    // The correction factor may have been lowered after setup (SetCKKSBootCorrectionFactor), which calls for less
++    // shrinking than the folded 2^-c: the difference is a power of two, so it is applied as an integer
++    // multiplication, which consumes no level and needs no re-encoding of the matrices. A raised correction factor
++    // would need an additional shrink, which costs a level, so the matrices have to be encoded with it instead.
++    if (correction > p.m_foldedCorrection)
++        OPENFHE_THROW(
++                "The correction factor of StC-first bootstrapping was raised after EvalBootstrapSetup; pass it to "
++                "EvalBootstrapSetup instead.");
++    if (correction < p.m_foldedCorrection)
++        algo->MultByIntegerInPlace(raised, uint64_t(1) << (p.m_foldedCorrection - correction));
+ 
+     ModRaiseInPlace(raised, elementParamsRaisedPtr);
+ 
+@@ -1457,12 +1698,6 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
      uint32_t M = cc.GetCyclotomicOrder();
      uint32_t slots = (numSlots == 0) ? M / 4 : numSlots;
  
@@ -1467,7 +2523,7 @@ index 6d1ff13..ff80a7b 100644
      // even for the case of a single slot we need one level for rescaling
      uint32_t logSlots = (slots < 3) ? 1 : std::log2(slots);
  
-@@ -1486,8 +1658,27 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
+@@ -1486,8 +1721,27 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
          newBudget1 = 1;
      }
  
@@ -1497,7 +2553,7 @@ index 6d1ff13..ff80a7b 100644
  
      uint32_t m = 4 * slots;
      uint32_t mmask = m - 1;  // assumes m is power of 2
-@@ -1513,8 +1704,6 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
+@@ -1513,8 +1767,6 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
      }
      ksiPows[m] = ksiPows[0];
  
@@ -1506,7 +2562,7 @@ index 6d1ff13..ff80a7b 100644
      // K must match the range of the complex-exponential Chebyshev table selected in EvalFEFuncBootstrap;
      // K_UNIFORM_FEFBT covers all composite degrees and ring dimensions, as in regular bootstrapping
      double k = GetModRaiseOverflowBound(cryptoParams, K_UNIFORM_FEFBT);
-@@ -1540,11 +1729,6 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
+@@ -1540,13 +1792,11 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
      double scaleEnc = ((compositeDegree > 1) ? pre / post : pre) / k;
      double scaleDec = 1.0 / pre;
  
@@ -1516,9 +2572,132 @@ index 6d1ff13..ff80a7b 100644
 -    uint32_t L0 = cryptoParams->GetElementParams()->GetParams().size() - (st == FLEXIBLEAUTOEXT);
 -
      uint32_t lEnc = L0 - compositeDegree * (precom->m_paramsEnc.lvlb + 1);
-     uint32_t lDec = (2 + (st == FLEXIBLEAUTOEXT)) * compositeDegree;
+-    uint32_t lDec = (2 + (st == FLEXIBLEAUTOEXT)) * compositeDegree;
++    // SlotsToCoeffs ends on the towers the modulus raise starts from (see GetStCFirstDecodingScale); there is no
++    // correction, as the message must reach ModRaise at exactly the scale of the argument of the complex exponential
++    uint32_t lDec = compositeDegree;
++    scaleDec *= GetStCFirstDecodingScale(cryptoParams, 0);
  
-@@ -1655,8 +1839,9 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
+     bool isLTBootstrap = (precom->m_paramsEnc.lvlb == 1) && (precom->m_paramsDec.lvlb == 1);
+ 
+@@ -1590,11 +1840,115 @@ void FHECKKSRNS::EvalFEFuncBootstrapSetup(const CryptoContextImpl<DCRTPoly>& cc,
+     }
+ }
+ 
++FHECKKSRNS::StCFirstRaiseScaling FHECKKSRNS::GetStCFirstRaiseScaling(
++        const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams) {
++    const auto st = cryptoParams->GetScalingTechnique();
++    const uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
++    const auto& moduli = cryptoParams->GetElementParams()->GetParams();
++
++    // SlotsToCoeffs ends with a pending rescale (noise degree 2) of the compositeDegree towers above the bottom ones
++    const uint32_t towers = 2 * compositeDegree;
++    const double sf = cryptoParams->GetScalingFactorReal(moduli.size() - towers);
++
++    StCFirstRaiseScaling raise;
++    raise.stcSF = sf * sf;
++    raise.droppedModuli = 1.0;
++    for (uint32_t i = towers - compositeDegree; i < towers; ++i)
++        raise.droppedModuli *= moduli[i]->GetModulus().ConvertToDouble();
++    // the raised ciphertext does not include the extra modulus of FLEXIBLEAUTOEXT
++    raise.targetSF = cryptoParams->GetScalingFactorReal(st == FLEXIBLEAUTOEXT);
++    return raise;
++}
++
++double FHECKKSRNS::GetStCFirstDecodingScale(const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams,
++                                            uint32_t correction) {
++    double scale = std::ldexp(1.0, -static_cast<int32_t>(correction));
++    const auto st = cryptoParams->GetScalingTechnique();
++    if (st != FIXEDMANUAL && st != FIXEDAUTO) {
++        const auto raise = GetStCFirstRaiseScaling(cryptoParams);
++        scale *= raise.targetSF * raise.droppedModuli / raise.stcSF;
++    }
++    return scale;
++}
++
++FHECKKSRNS::StCFirstAutoIteration FHECKKSRNS::GetStCFirstAutoIteration(
++        const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams, uint32_t ringDim, uint32_t slots) const {
++    StCFirstAutoIteration autoIteration;
++    if (m_correctionFactorExplicit)
++        return autoIteration;
++    double qDouble = GetBigModulus(cryptoParams);
++    double powP    = std::pow(2, cryptoParams->GetPlaintextModulus());
++    int32_t deg    = std::round(std::log2(qDouble / powP));
++    // deg counts toward the target factor; the sparse-family two-iteration optimum measures one higher
++    const uint32_t targetFactor =
++            AUTO_ITERATION_CORRECTION_FACTOR + ((cryptoParams->GetSecretKeyDist() == UNIFORM_TERNARY) ? 0 : 1);
++    const uint32_t target   = (deg < static_cast<int32_t>(targetFactor)) ? targetFactor - deg : 0;
++    const uint32_t folded   = GetBootPrecom(slots, CKKSBootstrapPrecom::BOOTSTRAP).m_foldedCorrection;
++    autoIteration.correction = std::min(folded, target);
++    // a single round at factor cf carries about 2*cf - 1 bits; a larger error scaling overflows the
++    // second pass, so cap at what the factor actually used carries
++    const uint32_t effectiveFactor = autoIteration.correction + static_cast<uint32_t>(deg);
++    autoIteration.precisionCap     = std::max(2 * effectiveFactor, 7u) - 6;
++    // the caller's precision carries the message magnitude, which cancels in the drop from the default
++    // factor, so the floor tightens the cap for any magnitude (only within the fitted ring range)
++    if (ringDim >= (1u << 12)) {
++        const double floorB           = EstimateBootstrapNoiseFloor(cryptoParams, ringDim, slots, true);
++        autoIteration.adaptive        = true;
++        autoIteration.precisionOffset = (2 * static_cast<int32_t>(effectiveFactor) - 1) -
++                                        static_cast<int32_t>(std::round(floorB)) + static_cast<int32_t>(folded);
++    }
++    return autoIteration;
++}
++
++uint32_t FHECKKSRNS::GetBootstrapCorrection(const std::shared_ptr<CryptoParametersCKKSRNS>& cryptoParams) const {
++#if NATIVEINT == 128
++    return 0;
++#else
++    double qDouble = GetBigModulus(cryptoParams);
++    double powP = std::pow(2, cryptoParams->GetPlaintextModulus());
++    int32_t deg = std::round(std::log2(qDouble / powP));
++    // For composite scaling, deg may exceed the correction factor (the first modulus is typically much larger than
++    // the scaling factor); in that case no correction is applied instead of letting the unsigned subtraction wrap.
++    return (deg < static_cast<int32_t>(m_correctionFactor)) ? m_correctionFactor - deg : 0;
++#endif
++}
++
++void FHECKKSRNS::CheckStCFirstInputScalingFactor(ConstCiphertext<DCRTPoly>& ciphertext) {
++    const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(ciphertext->GetCryptoParameters());
++    const auto st = cryptoParams->GetScalingTechnique();
++    if (st == FIXEDMANUAL || st == FIXEDAUTO)
++        return;
++    if (std::abs(ciphertext->GetScalingFactor() / cryptoParams->GetScalingFactorReal(ciphertext->GetLevel()) - 1.0) >
++        STC_FIRST_SCALING_FACTOR_TOLERANCE)
++        OPENFHE_THROW(
++                "The scaling factor of the input to bootstrapping differs from the scaling factor of its level; "
++                "provide an input with at least one more level.");
++}
++
++void FHECKKSRNS::RescaleStCFirstOutputInPlace(Ciphertext<DCRTPoly>& ciphertext) {
++    const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(ciphertext->GetCryptoParameters());
++    const auto st = cryptoParams->GetScalingTechnique();
++    const uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
++    auto algo = ciphertext->GetCryptoContext()->GetScheme();
++    if (st == FIXEDMANUAL || st == FIXEDAUTO) {
++        algo->ModReduceInternalInPlace(ciphertext, compositeDegree * (ciphertext->GetNoiseScaleDeg() - 1));
++        return;
++    }
++    // the ratio between the scaling factor of the raised level and the one this rescale yields is folded into the
++    // SlotsToCoeffs matrix (see GetStCFirstDecodingScale)
++    const auto raise = GetStCFirstRaiseScaling(cryptoParams);
++    if (ciphertext->GetNoiseScaleDeg() != 2 ||
++        std::abs(ciphertext->GetScalingFactor() / raise.stcSF - 1.0) > STC_FIRST_SCALING_FACTOR_TOLERANCE)
++        OPENFHE_THROW("Unexpected scaling factor of the SlotsToCoeffs output in bootstrapping.");
++    algo->ModReduceInternalInPlace(ciphertext, compositeDegree);
++    ciphertext->SetScalingFactor(raise.targetSF);
++}
++
+ // Everything in FE functional bootstrapping that does not depend on the target function: SlotsToCoeffs,
+ // modulus raise, CoeffsToSlots, and the complex exponential. The result encrypts exp(2*Pi*i*t) with
+ // t = mu/2 the message embedded into half of the Fourier series period, which is the variable that every
+ // target function's series is then evaluated at.
+-Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly>& ciphertext) const {
++std::vector<Ciphertext<DCRTPoly>> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly>& ciphertext) const {
+     const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(ciphertext->GetCryptoParameters());
+ 
+     if (cryptoParams->GetKeySwitchTechnique() != HYBRID)
+@@ -1655,8 +2009,9 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
      double pre = (compositeDegree > 1) ? 1.0 : std::pow(2, -deg);
  
      // complex-exponential Chebyshev table matching the K folded into the CoeffsToSlots matrix at setup; the K = 28
@@ -1530,7 +2709,200 @@ index 6d1ff13..ff80a7b 100644
      const auto& coeffExp = (skd == UNIFORM_TERNARY) ? coeff_exp_696_double_27 :
                             smallSparseKey           ? coeff_exp_16_double_23 :
                                                        coeff_exp_28_double_48;
-@@ -2065,7 +2250,7 @@ std::vector<ReadOnlyPlaintext> FHECKKSRNS::EvalLinearTransformPrecompute(
+@@ -1670,10 +2025,9 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
+     // Only work with the minimum number of required levels.
+     auto ctxtDepleted = ciphertext->Clone();
+ 
+-    // The SlotsToCoeffs matrix is encoded for an input with compositeDegree * (lvlb + 2) towers
++    // The SlotsToCoeffs matrix is encoded for an input with compositeDegree * (lvlb + 1) towers
+     // remaining (lDec in EvalFEFuncBootstrapSetup), so each level below costs compositeDegree towers.
+-    // FLEXIBLEAUTOEXT (one extra tower) and composite scaling are mutually exclusive.
+-    auto expectedLevel = L0 - compositeDegree * (p.m_paramsDec.lvlb + 2) - (st == FLEXIBLEAUTOEXT);
++    auto expectedLevel = L0 - compositeDegree * (p.m_paramsDec.lvlb + 1);
+ 
+     if (ctxtDepleted->GetLevel() + compositeDegree * (ctxtDepleted->GetNoiseScaleDeg() - 1) > expectedLevel) {
+         OPENFHE_THROW("Not enough levels to perform FE functional bootstrapping.");
+@@ -1702,6 +2056,8 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
+             ctxtDepleted->SetScalingFactor(targetScf);
+         }
+     }
++    // an input with more levels than needed is brought to the scaling factor of the expected level above
++    CheckStCFirstInputScalingFactor(ctxtDepleted);
+ 
+ #ifdef BOOTSTRAPTIMING
+     TIC(t);
+@@ -1733,10 +2089,9 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
+     //------------------------------------------------------------------------------
+ 
+     auto raised = ctxtDepleted;
+-    algo->ModReduceInternalInPlace(raised, compositeDegree * (raised->GetNoiseScaleDeg() - 1));
+-    uint32_t lvl = (st != FLEXIBLEAUTOEXT) ? 0 : 1;
+-    // correction factor 1: the argument of the complex exponential must stay at the exact message scale
+-    AdjustCiphertext(raised, 1.0, lvl);
++    // the last rescale of SlotsToCoeffs lands on the raising towers at the exact scale of the argument of the
++    // complex exponential
++    RescaleStCFirstOutputInPlace(raised);
+ 
+     ModRaiseInPlace(raised, elementParamsRaisedPtr);
+ 
+@@ -1761,20 +2116,29 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
+     auto ctxtEnc =
+             (isLTBootstrap) ? EvalLinearTransform(p.m_U0hatTPre, raised) : EvalCoeffsToSlots(p.m_U0hatTPreFFT, raised);
+ 
+-    // Keep only the real channel: for CKKSDataType REAL the encoding matrices pack both coefficient halves
+-    // into it (flagPack is false in EvalFEFuncBootstrapSetup), and for COMPLEX the imaginary half of the
+-    // message is dropped, the Fourier series result being real-valued either way.
++    // Split the homomorphic encoding into its channels. For CKKSDataType REAL the encoding matrices pack both
++    // coefficient halves into the real channel (flagPack is false in EvalFEFuncBootstrapSetup), so only that
++    // channel is kept. For COMPLEX the real channel holds the real parts of the message and the imaginary
++    // channel its imaginary parts; the complex exponential and the series only work on real inputs, so the
++    // imaginary channel is moved to the real part of a second ciphertext and processed alongside (as in
++    // EvalBootstrapStCFirst), and the caller recombines the two results.
+     auto& evalKeyMap = cc->GetEvalAutomorphismKeyMap(ctxtEnc->GetKeyTag());
+     auto conj = Conjugate(ctxtEnc, evalKeyMap);
+-    cc->EvalAddInPlace(ctxtEnc, conj);
++    std::vector<Ciphertext<DCRTPoly>> ctxtChannels;
++    ctxtChannels.reserve(2);
++    ctxtChannels.emplace_back(ctxtEnc);
++    if (cc->GetCKKSDataType() == COMPLEX) {
++        ctxtChannels.emplace_back(cc->EvalSub(ctxtEnc, conj));
++        algo->MultByMonomialInPlace(ctxtChannels[1], 3 * N / 2);
++    }
++    cc->EvalAddInPlace(ctxtChannels[0], conj);
+ 
+-    if (st == FIXEDMANUAL) {
+-        while (ctxtEnc->GetNoiseScaleDeg() > 1) {
+-            cc->ModReduceInPlace(ctxtEnc);
+-        }
+-    } else {
+-        if (ctxtEnc->GetNoiseScaleDeg() == 2) {
+-            algo->ModReduceInternalInPlace(ctxtEnc, compositeDegree);
++    for (auto& ctxt : ctxtChannels) {
++        if (st == FIXEDMANUAL) {
++            while (ctxt->GetNoiseScaleDeg() > 1)
++                cc->ModReduceInPlace(ctxt);
++        } else if (ctxt->GetNoiseScaleDeg() == 2) {
++            algo->ModReduceInternalInPlace(ctxt, compositeDegree);
+         }
+     }
+ 
+@@ -1785,14 +2149,16 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
+ #endif
+ 
+     //------------------------------------------------------------------------------
+-    // Running the Complex Exponential Evaluation
++    // Running the Complex Exponential Evaluation (on each channel)
+     //------------------------------------------------------------------------------
+ 
+-    auto ctxtExp = algo->EvalChebyshevSeries(ctxtEnc, coeffExp, -1, 1);
+-    // double-angle iterations for the complex exponential: each squaring doubles the argument
+-    for (uint32_t i = 0; i < rFunc; ++i) {
+-        cc->EvalSquareInPlace(ctxtExp);
+-        cc->ModReduceInPlace(ctxtExp);
++    for (auto& ctxt : ctxtChannels) {
++        ctxt = algo->EvalChebyshevSeries(ctxt, coeffExp, -1, 1);
++        // double-angle iterations for the complex exponential: each squaring doubles the argument
++        for (uint32_t i = 0; i < rFunc; ++i) {
++            cc->EvalSquareInPlace(ctxt);
++            cc->ModReduceInPlace(ctxt);
++        }
+     }
+ 
+ #ifdef BOOTSTRAPTIMING
+@@ -1800,7 +2166,19 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapExp(ConstCiphertext<DCRTPoly
+     OPENFHE_DIAGNOSTIC_ERR << "EvalExp time: " << timeExp / 1000.0 << " s\n";
+ #endif
+ 
+-    return ctxtExp;
++    return ctxtChannels;
++}
++
++// Twice the real parts of the series of the real and imaginary channels, recombined into one ciphertext:
++// 2*Re(s0) + i*2*Re(s1) = (s0 + i*s1) + conj(s0 - i*s1), so one conjugation serves both channels
++// (multiplication by i = X^{N/2} in the slots is free).
++static Ciphertext<DCRTPoly> TwiceRealPartPair(Ciphertext<DCRTPoly> s0, Ciphertext<DCRTPoly> s1) {
++    auto cc = s0->GetCryptoContext();
++    cc->GetScheme()->MultByMonomialInPlace(s1, cc->GetRingDimension() / 2);
++    auto diff = cc->EvalSub(s0, s1);
++    cc->EvalAddInPlace(s0, s1);
++    cc->EvalAddInPlace(s0, FHECKKSRNS::Conjugate(diff, cc->GetEvalAutomorphismKeyMap(diff->GetKeyTag())));
++    return s0;
+ }
+ 
+ // Twice the real part of an evaluated Fourier series, which is the FE functional bootstrapping output
+@@ -1816,7 +2194,7 @@ Ciphertext<DCRTPoly> FHECKKSRNS::TwiceRealPart(const Ciphertext<DCRTPoly>& ctxtS
+ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrap(ConstCiphertext<DCRTPoly>& ciphertext,
+                                                      const std::vector<std::complex<double>>& coefficients) const {
+     auto ctxtExp = EvalFEFuncBootstrapExp(ciphertext);
+-    auto algo = ctxtExp->GetCryptoContext()->GetScheme();
++    auto algo = ctxtExp[0]->GetCryptoContext()->GetScheme();
+ 
+ #ifdef BOOTSTRAPTIMING
+     TimeVar t;
+@@ -1824,7 +2202,9 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrap(ConstCiphertext<DCRTPoly>&
+     TIC(t);
+ #endif
+ 
+-    auto result = TwiceRealPart(algo->EvalPoly(ctxtExp, coefficients));
++    auto result = (ctxtExp.size() > 1) ? TwiceRealPartPair(algo->EvalPoly(ctxtExp[0], coefficients),
++                                                           algo->EvalPoly(ctxtExp[1], coefficients)) :
++                                         TwiceRealPart(algo->EvalPoly(ctxtExp[0], coefficients));
+ 
+ #ifdef BOOTSTRAPTIMING
+     timeSeries = TOC(t);
+@@ -1845,7 +2225,7 @@ std::shared_ptr<seriesPowers<DCRTPoly>> FHECKKSRNS::EvalFEFuncBootstrapPrecomput
+                 "complex-exponential powers; use EvalFEFuncBootstrap for a shorter series.");
+ 
+     auto ctxtExp = EvalFEFuncBootstrapExp(ciphertext);
+-    auto algo = ctxtExp->GetCryptoContext()->GetScheme();
++    auto algo = ctxtExp[0]->GetCryptoContext()->GetScheme();
+ 
+ #ifdef BOOTSTRAPTIMING
+     TimeVar t;
+@@ -1853,7 +2233,14 @@ std::shared_ptr<seriesPowers<DCRTPoly>> FHECKKSRNS::EvalFEFuncBootstrapPrecomput
+     TIC(t);
+ #endif
+ 
+-    auto powers = algo->EvalPowers(ctxtExp, coefficients);
++    auto powers = algo->EvalPowers(ctxtExp[0], coefficients);
++    if (ctxtExp.size() > 1) {
++        // CKKSDataType COMPLEX: the powers of the imaginary channel are stored alongside
++        auto powersIm = algo->EvalPowers(ctxtExp[1], coefficients);
++        powers = std::make_shared<seriesPowers<DCRTPoly>>(powers->powersRe, powers->powers2Re, powers->power2km1Re,
++                                                          powers->k, powers->m, powersIm->powersRe, powersIm->powers2Re,
++                                                          powersIm->power2km1Re);
++    }
+ 
+ #ifdef BOOTSTRAPTIMING
+     timePowers = TOC(t);
+@@ -1899,8 +2286,24 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalFEFuncBootstrapWithPrecomp(
+     TIC(t);
+ #endif
+ 
+-    auto algo = powers->powersRe.front()->GetCryptoContext()->GetScheme();
+-    auto result = TwiceRealPart(algo->EvalPolyWithPrecomp(powers, trimmed));
++    auto cc = powers->powersRe.front()->GetCryptoContext();
++    auto algo = cc->GetScheme();
++    Ciphertext<DCRTPoly> result;
++    if (cc->GetCKKSDataType() == COMPLEX) {
++        // the series is evaluated on the real and imaginary channels separately and the results recombined
++        if (powers->powersIm.empty())
++            OPENFHE_THROW(
++                    "CKKSDataType COMPLEX requires the powers of both the real and imaginary channels (the series "
++                    "powers were not produced by EvalFEFuncBootstrapPrecompute under this crypto context).");
++        auto powersRe = std::make_shared<seriesPowers<DCRTPoly>>(powers->powersRe, powers->powers2Re,
++                                                                 powers->power2km1Re, powers->k, powers->m);
++        auto powersIm = std::make_shared<seriesPowers<DCRTPoly>>(powers->powersIm, powers->powers2Im,
++                                                                 powers->power2km1Im, powers->k, powers->m);
++        result = TwiceRealPartPair(algo->EvalPolyWithPrecomp(powersRe, trimmed),
++                                   algo->EvalPolyWithPrecomp(powersIm, trimmed));
++    } else {
++        result = TwiceRealPart(algo->EvalPolyWithPrecomp(powers, trimmed));
++    }
+ 
+ #ifdef BOOTSTRAPTIMING
+     timeSeries = TOC(t);
+@@ -2065,7 +2468,7 @@ std::vector<ReadOnlyPlaintext> FHECKKSRNS::EvalLinearTransformPrecompute(
      auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(cc.GetCryptoParameters());
      auto compositeDegree = cryptoParams->GetCompositeDegree();
      auto elementParams = *(cryptoParams->GetElementParams());
@@ -1539,7 +2911,7 @@ index 6d1ff13..ff80a7b 100644
      for (uint32_t i = 0; i < towersToDrop; ++i)
          elementParams.PopLastParam();
  
-@@ -2111,7 +2296,7 @@ std::vector<ReadOnlyPlaintext> FHECKKSRNS::EvalLinearTransformPrecompute(
+@@ -2111,7 +2514,7 @@ std::vector<ReadOnlyPlaintext> FHECKKSRNS::EvalLinearTransformPrecompute(
      uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
      auto elementParams = *(cryptoParams->GetElementParams());
  
@@ -1548,7 +2920,7 @@ index 6d1ff13..ff80a7b 100644
      for (uint32_t i = 0; i < towersToDrop; ++i)
          elementParams.PopLastParam();
  
-@@ -2207,7 +2392,7 @@ std::vector<std::vector<ReadOnlyPlaintext>> FHECKKSRNS::EvalCoeffsToSlotsPrecomp
+@@ -2207,7 +2610,7 @@ std::vector<std::vector<ReadOnlyPlaintext>> FHECKKSRNS::EvalCoeffsToSlotsPrecomp
  
      auto elementParams = *(cryptoParams->GetElementParams());
  
@@ -1557,7 +2929,7 @@ index 6d1ff13..ff80a7b 100644
      for (uint32_t i = 0; i < towersToDrop; ++i)
          elementParams.PopLastParam();
  
-@@ -2377,7 +2562,8 @@ std::vector<std::vector<ReadOnlyPlaintext>> FHECKKSRNS::EvalSlotsToCoeffsPrecomp
+@@ -2377,7 +2780,8 @@ std::vector<std::vector<ReadOnlyPlaintext>> FHECKKSRNS::EvalSlotsToCoeffsPrecomp
      uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
      auto elementParams = *(cryptoParams->GetElementParams());
  
@@ -1567,7 +2939,29 @@ index 6d1ff13..ff80a7b 100644
      for (uint32_t i = 0; i < towersToDrop; ++i)
          elementParams.PopLastParam();
  
-@@ -3428,12 +3614,6 @@ void FHECKKSRNS::EvalFBTSetupInternal(const CryptoContextImpl<DCRTPoly>& cc, con
+@@ -2837,8 +3241,9 @@ uint32_t FHECKKSRNS::GetBootstrapDepth(uint32_t approxModDepth, const std::vecto
+ 
+ uint32_t FHECKKSRNS::GetBootstrapDepth(const std::vector<uint32_t>& levelBudget, SecretKeyDist secretKeyDist) {
+     uint32_t approxModDepth = GetModDepthInternal(secretKeyDist);
+-    // AA: note that the scalings by double constants are not captured here.
+-    // One extra level is consumed before ModRaise (correction factor), and another is consumed after ModRaise (normalization).
++    // AA: note that the scalings by double constants are not captured here. In the ModRaise-first variant, one extra
++    // level is consumed before ModRaise (correction factor), and another is consumed after ModRaise (normalization).
++    // In the StC-first variant the correction is folded into SlotsToCoeffs (see GetStCFirstDecodingScale).
+     return approxModDepth + levelBudget[0] + levelBudget[1];
+ }
+ 
+@@ -3419,7 +3824,8 @@ void FHECKKSRNS::EvalFBTSetupInternal(const CryptoContextImpl<DCRTPoly>& cc, con
+                                       uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut,
+                                       const BigInteger& Bigq, const PublicKey<DCRTPoly>& pubKey,
+                                       const std::vector<uint32_t>& dim1, const std::vector<uint32_t>& levelBudget,
+-                                      uint32_t lvlsAfterBoot, uint32_t depthLeveledComputation, size_t order) {
++                                      uint32_t lvlsAfterBoot, uint32_t depthLeveledComputation, size_t order,
++                                      uint32_t numValues) {
+     const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(cc.GetCryptoParameters());
+     if (cryptoParams->GetKeySwitchTechnique() != HYBRID)
+         OPENFHE_THROW("CKKS Functional Bootstrapping is only supported for the Hybrid key switching method.");
+@@ -3428,11 +3834,10 @@ void FHECKKSRNS::EvalFBTSetupInternal(const CryptoContextImpl<DCRTPoly>& cc, con
      uint32_t M = cc.GetCyclotomicOrder();
      uint32_t slots = (numSlots == 0) ? M / 4 : numSlots;
  
@@ -1576,11 +2970,14 @@ index 6d1ff13..ff80a7b 100644
 -
 -    precom->m_slots = slots;
 -    precom->m_variant = CKKSBootstrapPrecom::FBT;
--
++    const bool fullPacking = (slots == M / 4);
++    if (numValues > (fullPacking ? 2 * slots : slots))
++        OPENFHE_THROW("The number of RLWE values (" + std::to_string(numValues) + ") exceeds the capacity of " +
++                      std::to_string(slots) + " slots.");
+ 
      // even for the case of a single slot we need one level for rescaling
      uint32_t logSlots = (slots < 3) ? 1 : std::log2(slots);
- 
-@@ -3445,9 +3625,6 @@ void FHECKKSRNS::EvalFBTSetupInternal(const CryptoContextImpl<DCRTPoly>& cc, con
+@@ -3445,9 +3850,6 @@ void FHECKKSRNS::EvalFBTSetupInternal(const CryptoContextImpl<DCRTPoly>& cc, con
      if (levelBudget[0] < 1 || levelBudget[1] < 1)
          OPENFHE_THROW("The level budget cannot be zero. Please set it to be at least one and at most log(slots).");
  
@@ -1590,7 +2987,7 @@ index 6d1ff13..ff80a7b 100644
      uint32_t m = 4 * slots;
      uint32_t mmask = m - 1;  // assumes m is power of 2
  
-@@ -3542,18 +3719,17 @@ void FHECKKSRNS::EvalFBTSetupInternal(const CryptoContextImpl<DCRTPoly>& cc, con
+@@ -3542,18 +3944,18 @@ void FHECKKSRNS::EvalFBTSetupInternal(const CryptoContextImpl<DCRTPoly>& cc, con
  
      L0 -= (st == FLEXIBLEAUTOEXT);
  
@@ -1615,64 +3012,339 @@ index 6d1ff13..ff80a7b 100644
 +    auto& precom = m_bootPrecomMap[slots];
 +    precom->m_slots = slots;
 +    precom->m_variant = CKKSBootstrapPrecom::FBT;
++    precom->m_FBTComplexPacking = fullPacking && (numValues == 0 || numValues > slots);
 +    precom->m_paramsEnc = GetCollapsedFFTParams(slots, levelBudget[0], dim1[0]);
 +    precom->m_paramsDec = GetCollapsedFFTParams(slots, levelBudget[1], dim1[1]);
  
      // each level consists of compositeDegree towers
      uint32_t lEnc = L0 - compositeDegree * (levelBudget[0] + 1);
-@@ -3858,9 +4034,9 @@ std::shared_ptr<seriesPowers<DCRTPoly>> FHECKKSRNS::EvalMVBPrecomputeInternal(
-         //------------------------------------------------------------------------------
+@@ -3594,18 +3996,18 @@ void FHECKKSRNS::EvalFBTSetup(const CryptoContextImpl<DCRTPoly>& cc,
+                               const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                               const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                               const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot,
+-                              uint32_t depthLeveledComputation, size_t order) {
++                              uint32_t depthLeveledComputation, size_t order, uint32_t numValues) {
+     EvalFBTSetupInternal(cc, coefficients, numSlots, PIn, POut, Bigq, pubKey, dim1, levelBudget, lvlsAfterBoot,
+-                         depthLeveledComputation, order);
++                         depthLeveledComputation, order, numValues);
+ }
  
-         if (digitBitSize == 1 && order == 1) {
+ void FHECKKSRNS::EvalFBTSetup(const CryptoContextImpl<DCRTPoly>& cc, const std::vector<int64_t>& coefficients,
+                               uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+                               const PublicKey<DCRTPoly>& pubKey, const std::vector<uint32_t>& dim1,
+                               const std::vector<uint32_t>& levelBudget, uint32_t lvlsAfterBoot,
+-                              uint32_t depthLeveledComputation, size_t order) {
++                              uint32_t depthLeveledComputation, size_t order, uint32_t numValues) {
+     EvalFBTSetupInternal(cc, coefficients, numSlots, PIn, POut, Bigq, pubKey, dim1, levelBudget, lvlsAfterBoot,
+-                         depthLeveledComputation, order);
++                         depthLeveledComputation, order, numValues);
+ }
+ 
+ Ciphertext<DCRTPoly> FHECKKSRNS::EvalHomDecoding(ConstCiphertext<DCRTPoly>& ciphertext, uint64_t postScaling,
+@@ -3815,165 +4217,115 @@ std::shared_ptr<seriesPowers<DCRTPoly>> FHECKKSRNS::EvalMVBPrecomputeInternal(
+     auto& p = GetBootPrecom(slots, CKKSBootstrapPrecom::FBT);
+     bool isLTBootstrap = (p.m_paramsEnc.lvlb == 1) && (p.m_paramsDec.lvlb == 1);
+ 
+-    std::vector<Ciphertext<DCRTPoly>> ctxtEnc;
+-    ctxtEnc.reserve(2);
+-    std::shared_ptr<seriesPowers<DCRTPoly>> ctxtPowers;
+-
+-    if (slots == M / 4) {
+-        //------------------------------------------------------------------------------
+-        // FULLY PACKED CASE
+-        //------------------------------------------------------------------------------
+-
++    // The homomorphic encoding yields one ciphertext whose real channel holds the lower half of the
++    // coefficients and whose imaginary channel holds the upper half. The approximate modular reduction
++    // only works on real inputs, so the channels have to be processed as separate ciphertexts. Whether the
++    // imaginary channel is kept (two ciphertexts) or dropped (one ciphertext) depends on the packing recorded
++    // by EvalFBTSetup:
++    // - full packing (N/2 slots) of more than N/2 RLWE values: both halves carry data, and two ciphertexts go
++    //   through the modular reduction and the LUT evaluation;
++    // - full packing of N/2 RLWE values: they occupy the lower half (the upper half holds no data), so only
++    //   the real channel is kept and a single ciphertext is processed;
++    // - sparse packing (fewer than N/2 slots): the RLWE encryption duplicates the values into both halves,
++    //   which the partial sum folds onto the real channel, so a single ciphertext is processed.
++    const bool keepImagChannel = p.m_FBTComplexPacking;
++
++    if (slots != M / 4) {
+         //------------------------------------------------------------------------------
+-        // Running CoeffToSlot
++        // SPARSELY PACKED CASE: Running PartialSum
+         //------------------------------------------------------------------------------
++        EvalPartialSumInPlace(raised, slots);
++    }
+ 
+-        // need to call internal modular reduction so it also works for FLEXIBLEAUTO
+-        algo->ModReduceInternalInPlace(raised, compositeDegree);
++    //------------------------------------------------------------------------------
++    // Running CoeffsToSlots
++    //------------------------------------------------------------------------------
+ 
+-        // only one linear transform is needed as the other one can be derived
+-        ctxtEnc.emplace_back((isLTBootstrap) ? EvalLinearTransform(p.m_U0hatTPre, raised) :
+-                                               EvalCoeffsToSlots(p.m_U0hatTPreFFT, raised));
++    // need to call internal modular reduction so it also works for FLEXIBLEAUTO
++    algo->ModReduceInternalInPlace(raised, compositeDegree);
+ 
+-        auto conj = Conjugate(ctxtEnc[0], cc->GetEvalAutomorphismKeyMap(ctxtEnc[0]->GetKeyTag()));
++    // only one linear transform is needed as the other one can be derived
++    std::vector<Ciphertext<DCRTPoly>> ctxtEnc;
++    ctxtEnc.reserve(2);
++    ctxtEnc.emplace_back((isLTBootstrap) ? EvalLinearTransform(p.m_U0hatTPre, raised) :
++                                           EvalCoeffsToSlots(p.m_U0hatTPreFFT, raised));
+ 
++    auto conj = Conjugate(ctxtEnc[0], cc->GetEvalAutomorphismKeyMap(ctxtEnc[0]->GetKeyTag()));
++    if (keepImagChannel) {
++        // the imaginary channel (upper half of the coefficients), moved to the real part
+         ctxtEnc.emplace_back(cc->EvalSub(ctxtEnc[0], conj));
+-        cc->EvalAddInPlaceNoCheck(ctxtEnc[0], conj);
+         algo->MultByMonomialInPlace(ctxtEnc[1], 3 * M / 4);
++    }
++    // the real channel (lower half of the coefficients)
++    cc->EvalAddInPlaceNoCheck(ctxtEnc[0], conj);
+ 
+-        if (cryptoParams->GetScalingTechnique() == FIXEDMANUAL) {
+-            while (ctxtEnc[0]->GetNoiseScaleDeg() > 1) {
+-                cc->ModReduceInPlace(ctxtEnc[0]);
+-                cc->ModReduceInPlace(ctxtEnc[1]);
+-            }
+-        } else {
+-            if (ctxtEnc[0]->GetNoiseScaleDeg() == 2) {
+-                algo->ModReduceInternalInPlace(ctxtEnc[0], compositeDegree);
+-                algo->ModReduceInternalInPlace(ctxtEnc[1], compositeDegree);
+-            }
+-        }
+-
+-        //------------------------------------------------------------------------------
+-        // Computing the powers for Approximate Mod Reduction
+-        //------------------------------------------------------------------------------
+-
+-        if (digitBitSize == 1 && order == 1) {
 -            auto& coeff_cos = (skd == UNIFORM_TERNARY)     ? coeff_cos_672_double_104 :
 -                              (skd == SPARSE_ENCAPSULATED) ? coeff_cos_16_double_50 :
 -                                                             coeff_cos_28_double_68;
-+            auto& coeff_cos = (skd == UNIFORM_TERNARY)  ? coeff_cos_672_double_104 :
-+                              IsSparseEncapsulated(skd) ? coeff_cos_16_double_50 :
-+                                                          coeff_cos_28_double_68;
+-
+-            ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_cos, coeffLowerBound, coeffUpperBound);
+-            ctxtEnc[1] = algo->EvalChebyshevSeries(ctxtEnc[1], coeff_cos, coeffLowerBound, coeffUpperBound);
+-
+-            for (auto& ctxt : ctxtEnc) {
+-                // Double angle-iterations to get cos(pi*x)
+-                for (uint32_t i = 1; i < numIter; ++i) {
+-                    cc->EvalSquareInPlace(ctxt);
+-                    cc->EvalAddInPlaceNoCheck(ctxt, ctxt);
+-                    cc->EvalSubInPlace(ctxt, 1.0);
+-                    cc->ModReduceInPlace(ctxt);
+-                }
+-                // cos(pi x) after the loop above; square once more to get cos^2(pi x)
+-                cc->EvalSquareInPlace(ctxt);
+-                cc->ModReduceInPlace(ctxt);  // cos^2(pi x)
+-            }
+-        } else {
+-            auto& coeff_exp = (skd == UNIFORM_TERNARY)     ? coeff_exp_672_double_104 :
+-                              (skd == SPARSE_ENCAPSULATED) ? coeff_exp_16_double_46 :
+-                                                             coeff_exp_28_double_69;
+-
+-            // Obtain the exp(2*Pi*i*x/2^numIter) approximation via Chebyshev Basis Polynomial Interpolation
+-            ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_exp, coeffLowerBound, coeffUpperBound);
+-            ctxtEnc[1] = algo->EvalChebyshevSeries(ctxtEnc[1], coeff_exp, coeffLowerBound, coeffUpperBound);
+-
+-            for (auto& ctxt : ctxtEnc) {
+-                // Double angle-iterations to get exp(2*Pi*i*x)
+-                for (uint32_t i = 0; i < numIter; ++i) {
+-                    cc->EvalSquareInPlace(ctxt);
+-                    cc->ModReduceInPlace(ctxt);
+-                }
+-            }
+-        }
+-
+-        auto ctxtPowersRe = algo->EvalPowers(ctxtEnc[0], coefficients);
+-        auto ctxtPowersIm = algo->EvalPowers(ctxtEnc[1], coefficients);
+-
+-        if (ctxtPowersRe->powers2Re.size() == 0) {
+-            ctxtPowers = std::make_shared<seriesPowers<DCRTPoly>>(ctxtPowersRe->powersRe, ctxtPowersIm->powersRe);
+-        } else {
+-            ctxtPowers = std::make_shared<seriesPowers<DCRTPoly>>(
+-                    ctxtPowersRe->powersRe, ctxtPowersRe->powers2Re, ctxtPowersRe->power2km1Re, ctxtPowersRe->k,
+-                    ctxtPowersRe->m, ctxtPowersIm->powersRe, ctxtPowersIm->powers2Re, ctxtPowersIm->power2km1Re);
++    if (cryptoParams->GetScalingTechnique() == FIXEDMANUAL) {
++        while (ctxtEnc[0]->GetNoiseScaleDeg() > 1) {
++            for (auto& ctxt : ctxtEnc)
++                cc->ModReduceInPlace(ctxt);
+         }
+     } else {
+-        //------------------------------------------------------------------------------
+-        // SPARSELY PACKED CASE
+-        //------------------------------------------------------------------------------
+-
+-        //------------------------------------------------------------------------------
+-        // Running PartialSum
+-        //------------------------------------------------------------------------------
+-
+-        EvalPartialSumInPlace(raised, slots);
+-
+-        //------------------------------------------------------------------------------
+-        // Running CoeffsToSlots
+-        //------------------------------------------------------------------------------
+-
+-        algo->ModReduceInternalInPlace(raised, compositeDegree);
+-
+-        ctxtEnc.emplace_back((isLTBootstrap) ? EvalLinearTransform(p.m_U0hatTPre, raised) :
+-                                               EvalCoeffsToSlots(p.m_U0hatTPreFFT, raised));
+-
+-        auto& evalKeyMap = cc->GetEvalAutomorphismKeyMap(ctxtEnc[0]->GetKeyTag());
+-        cc->EvalAddInPlace(ctxtEnc[0], Conjugate(ctxtEnc[0], evalKeyMap));
+-
+-        if (cryptoParams->GetScalingTechnique() == FIXEDMANUAL) {
+-            while (ctxtEnc[0]->GetNoiseScaleDeg() > 1)
+-                cc->ModReduceInPlace(ctxtEnc[0]);
+-        } else {
+-            if (ctxtEnc[0]->GetNoiseScaleDeg() == 2)
+-                algo->ModReduceInternalInPlace(ctxtEnc[0], compositeDegree);
++        if (ctxtEnc[0]->GetNoiseScaleDeg() == 2) {
++            for (auto& ctxt : ctxtEnc)
++                algo->ModReduceInternalInPlace(ctxt, compositeDegree);
+         }
++    }
  
-             ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_cos, coeffLowerBound, coeffUpperBound);
-             ctxtEnc[1] = algo->EvalChebyshevSeries(ctxtEnc[1], coeff_cos, coeffLowerBound, coeffUpperBound);
-@@ -3878,9 +4054,9 @@ std::shared_ptr<seriesPowers<DCRTPoly>> FHECKKSRNS::EvalMVBPrecomputeInternal(
-                 cc->ModReduceInPlace(ctxt);  // cos^2(pi x)
+-        //------------------------------------------------------------------------------
+-        // Running Approximate Mod Reduction
+-        //------------------------------------------------------------------------------
++    //------------------------------------------------------------------------------
++    // Running Approximate Mod Reduction (on each channel)
++    //------------------------------------------------------------------------------
+ 
+-        if (digitBitSize == 1 && order == 1) {
+-            auto& coeff_cos = (skd == UNIFORM_TERNARY)     ? coeff_cos_672_double_104 :
+-                              (skd == SPARSE_ENCAPSULATED) ? coeff_cos_16_double_50 :
+-                                                             coeff_cos_28_double_68;
++    if (digitBitSize == 1 && order == 1) {
++        auto& coeff_cos = (skd == UNIFORM_TERNARY)  ? coeff_cos_672_double_104 :
++                          IsSparseEncapsulated(skd) ? coeff_cos_16_double_50 :
++                                                      coeff_cos_28_double_68;
+ 
+-            ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_cos, coeffLowerBound, coeffUpperBound);
++        for (auto& ctxt : ctxtEnc) {
++            ctxt = algo->EvalChebyshevSeries(ctxt, coeff_cos, coeffLowerBound, coeffUpperBound);
+ 
+             // Double angle-iterations to get cos(pi*x)
+             for (uint32_t i = 1; i < numIter; ++i) {
+-                cc->EvalSquareInPlace(ctxtEnc[0]);
+-                cc->EvalAddInPlaceNoCheck(ctxtEnc[0], ctxtEnc[0]);
+-                cc->EvalSubInPlace(ctxtEnc[0], 1.0);
+-                cc->ModReduceInPlace(ctxtEnc[0]);
++                cc->EvalSquareInPlace(ctxt);
++                cc->EvalAddInPlaceNoCheck(ctxt, ctxt);
++                cc->EvalSubInPlace(ctxt, 1.0);
++                cc->ModReduceInPlace(ctxt);
              }
-         } else {
+             // cos(pi x) after the loop above; square once more to get cos^2(pi x)
+-            cc->EvalSquareInPlace(ctxtEnc[0]);
+-            cc->ModReduceInPlace(ctxtEnc[0]);  // cos^2(pi x)
+-        } else {
 -            auto& coeff_exp = (skd == UNIFORM_TERNARY)     ? coeff_exp_672_double_104 :
 -                              (skd == SPARSE_ENCAPSULATED) ? coeff_exp_16_double_46 :
 -                                                             coeff_exp_28_double_69;
-+            auto& coeff_exp = (skd == UNIFORM_TERNARY)  ? coeff_exp_672_double_104 :
-+                              IsSparseEncapsulated(skd) ? coeff_exp_16_double_46 :
-+                                                          coeff_exp_28_double_69;
++            cc->EvalSquareInPlace(ctxt);
++            cc->ModReduceInPlace(ctxt);  // cos^2(pi x)
++        }
++    } else {
++        auto& coeff_exp = (skd == UNIFORM_TERNARY)  ? coeff_exp_672_double_104 :
++                          IsSparseEncapsulated(skd) ? coeff_exp_16_double_46 :
++                                                      coeff_exp_28_double_69;
  
++        for (auto& ctxt : ctxtEnc) {
              // Obtain the exp(2*Pi*i*x/2^numIter) approximation via Chebyshev Basis Polynomial Interpolation
-             ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_exp, coeffLowerBound, coeffUpperBound);
-@@ -3941,9 +4117,9 @@ std::shared_ptr<seriesPowers<DCRTPoly>> FHECKKSRNS::EvalMVBPrecomputeInternal(
+-            ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_exp, coeffLowerBound, coeffUpperBound);
++            ctxt = algo->EvalChebyshevSeries(ctxt, coeff_exp, coeffLowerBound, coeffUpperBound);
+ 
+             // Double angle-iterations to get exp(2*Pi*i*x)
+             for (uint32_t i = 0; i < numIter; ++i) {
+-                cc->EvalSquareInPlace(ctxtEnc[0]);
+-                cc->ModReduceInPlace(ctxtEnc[0]);
++                cc->EvalSquareInPlace(ctxt);
++                cc->ModReduceInPlace(ctxt);
+             }
+         }
++    }
+ 
+-        // No need to scale the message back up after Chebyshev interpolation
+-        ctxtPowers = algo->EvalPowers(ctxtEnc[0], coefficients);
++    //------------------------------------------------------------------------------
++    // Computing the powers for the LUT evaluation
++    //------------------------------------------------------------------------------
++
++    // No need to scale the message back up after Chebyshev interpolation
++    auto ctxtPowers = algo->EvalPowers(ctxtEnc[0], coefficients);
++    if (keepImagChannel) {
++        auto ctxtPowersIm = algo->EvalPowers(ctxtEnc[1], coefficients);
++        if (ctxtPowers->powers2Re.size() == 0) {
++            ctxtPowers = std::make_shared<seriesPowers<DCRTPoly>>(ctxtPowers->powersRe, ctxtPowersIm->powersRe);
++        } else {
++            ctxtPowers = std::make_shared<seriesPowers<DCRTPoly>>(
++                    ctxtPowers->powersRe, ctxtPowers->powers2Re, ctxtPowers->power2km1Re, ctxtPowers->k, ctxtPowers->m,
++                    ctxtPowersIm->powersRe, ctxtPowersIm->powers2Re, ctxtPowersIm->power2km1Re);
++        }
+     }
+ 
+     // 64-bit only: No need to scale back the message to its original scale.
+@@ -4009,12 +4361,18 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalMVBNoDecodingInternal(const std::shared_ptr
+ 
+     Ciphertext<DCRTPoly> ctxtEnc;
+ 
+-    if (slots == M4) {
++    // The powers of the imaginary channel (upper half of the coefficients) exist only for full packing of more
++    // than N/2 RLWE values (see EvalMVBPrecomputeInternal), where the look-up table is evaluated on both
++    // channels and the results are recombined; sparse packing and full packing of N/2 values evaluate it on
++    // the real channel alone.
++    const bool evalImagChannel = GetBootPrecom(slots, CKKSBootstrapPrecom::FBT).m_FBTComplexPacking;
++
++    if (evalImagChannel) {
+         //------------------------------------------------------------------------------
+-        // FULLY PACKED CASE
++        // FULLY PACKED COMPLEX CASE
+         //------------------------------------------------------------------------------
+         if (ciphertexts->powersIm.size() == 0)
+-            OPENFHE_THROW("Full packing requires powers for both the real and imaginary parts.");
++            OPENFHE_THROW("Full complex packing requires powers for both the real and imaginary parts.");
+         Ciphertext<DCRTPoly> ctxtEncI;
+ 
+         //------------------------------------------------------------------------------
+@@ -4036,6 +4394,8 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalMVBNoDecodingInternal(const std::shared_ptr
+                 algo->MultByIntegerInPlace(ctxtEncI, -ToReal(coefficients[1]));
+                 ctxtEncI = cc->EvalSub(ToReal(coefficients[0]), ctxtEncI);
+             }
++            algo->MultByMonomialInPlace(ctxtEncI, M4);
++            cc->EvalAddInPlace(ctxtEnc, ctxtEncI);
+         } else {
+             // Obtain the complex Hermite Trigonometric Interpolation via Power Basis Polynomial Interpolation
+             // Coefficients are divided by 2
+@@ -4054,20 +4414,16 @@ Ciphertext<DCRTPoly> FHECKKSRNS::EvalMVBNoDecodingInternal(const std::shared_ptr
+                                                                         ciphertexts->m);
+             }
+ 
+-            // Take the real part
++            // Take the real parts of both channels with a single conjugation
+             // Division by 2 was already performed
+-            ctxtEnc = cc->EvalPolyWithPrecomp(ctxtPowersRe, coefficients);
+-            cc->EvalAddInPlace(ctxtEnc, Conjugate(ctxtEnc, cc->GetEvalAutomorphismKeyMap(ctxtEnc->GetKeyTag())));
+-            ctxtEncI = cc->EvalPolyWithPrecomp(ctxtPowersIm, coefficients);
+-            cc->EvalAddInPlace(ctxtEncI, Conjugate(ctxtEncI, cc->GetEvalAutomorphismKeyMap(ctxtEnc->GetKeyTag())));
++            ctxtEnc = TwiceRealPartPair(cc->EvalPolyWithPrecomp(ctxtPowersRe, coefficients),
++                                        cc->EvalPolyWithPrecomp(ctxtPowersIm, coefficients));
+         }
+ 
+-        algo->MultByMonomialInPlace(ctxtEncI, M4);
+-        cc->EvalAddInPlace(ctxtEnc, ctxtEncI);
+         // No need to scale the message back up after Chebyshev interpolation
+     } else {
+         //------------------------------------------------------------------------------
+-        // SPARSELY PACKED CASE
++        // SINGLE CHANNEL CASE (sparse packing, or full packing with real data)
          //------------------------------------------------------------------------------
  
-         if (digitBitSize == 1 && order == 1) {
--            auto& coeff_cos = (skd == UNIFORM_TERNARY)     ? coeff_cos_672_double_104 :
--                              (skd == SPARSE_ENCAPSULATED) ? coeff_cos_16_double_50 :
--                                                             coeff_cos_28_double_68;
-+            auto& coeff_cos = (skd == UNIFORM_TERNARY)  ? coeff_cos_672_double_104 :
-+                              IsSparseEncapsulated(skd) ? coeff_cos_16_double_50 :
-+                                                          coeff_cos_28_double_68;
- 
-             ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_cos, coeffLowerBound, coeffUpperBound);
- 
-@@ -3958,9 +4134,9 @@ std::shared_ptr<seriesPowers<DCRTPoly>> FHECKKSRNS::EvalMVBPrecomputeInternal(
-             cc->EvalSquareInPlace(ctxtEnc[0]);
-             cc->ModReduceInPlace(ctxtEnc[0]);  // cos^2(pi x)
-         } else {
--            auto& coeff_exp = (skd == UNIFORM_TERNARY)     ? coeff_exp_672_double_104 :
--                              (skd == SPARSE_ENCAPSULATED) ? coeff_exp_16_double_46 :
--                                                             coeff_exp_28_double_69;
-+            auto& coeff_exp = (skd == UNIFORM_TERNARY)  ? coeff_exp_672_double_104 :
-+                              IsSparseEncapsulated(skd) ? coeff_exp_16_double_46 :
-+                                                          coeff_exp_28_double_69;
- 
-             // Obtain the exp(2*Pi*i*x/2^numIter) approximation via Chebyshev Basis Polynomial Interpolation
-             ctxtEnc[0] = algo->EvalChebyshevSeries(ctxtEnc[0], coeff_exp, coeffLowerBound, coeffUpperBound);
-@@ -4218,12 +4394,12 @@ uint32_t FHECKKSRNS::AdjustDepthFBTInternal(const std::vector<VectorDataType>& c
+         //------------------------------------------------------------------------------
+@@ -4218,12 +4574,12 @@ uint32_t FHECKKSRNS::AdjustDepthFBTInternal(const std::vector<VectorDataType>& c
      // K = 28 approximations of SPARSE_TERNARY
      if (UsesLargeSparseKey(skd, sparseKSHammingWeight))
          skd = SPARSE_TERNARY;
@@ -1691,7 +3363,7 @@ index 6d1ff13..ff80a7b 100644
      uint32_t depth = 0;
      switch (PInput.ConvertToInt()) {
          case 2:
-@@ -4290,7 +4466,7 @@ void FHECKKSRNS::ModRaiseInPlace(Ciphertext<DCRTPoly>& raised,
+@@ -4290,7 +4646,7 @@ void FHECKKSRNS::ModRaiseInPlace(Ciphertext<DCRTPoly>& raised,
      auto cc = raised->GetCryptoContext();
      const uint32_t N = cc->GetRingDimension();
      const uint32_t L0 = cryptoParams->GetElementParams()->GetParams().size();
@@ -1700,7 +3372,7 @@ index 6d1ff13..ff80a7b 100644
  
      auto* evalKeyMap = isEncapsulated ? &cc->GetEvalAutomorphismKeyMap(raised->GetKeyTag()) : nullptr;
      if (isEncapsulated) {
-@@ -4409,7 +4585,8 @@ EvalKey<DCRTPoly> FHECKKSRNS::KeySwitchGenSparse(const PrivateKey<DCRTPoly>& old
+@@ -4409,7 +4765,8 @@ EvalKey<DCRTPoly> FHECKKSRNS::KeySwitchGenSparse(const PrivateKey<DCRTPoly>& old
      // modulus for sparse encapsulation (generated in CryptoParametersCKKSRNS::PrecomputeCRTTables)
      const auto& paramsqp = cryptoParams->GetSparseKSParamsQP();
      if (nullptr == paramsqp)
@@ -1710,7 +3382,7 @@ index 6d1ff13..ff80a7b 100644
  
      const size_t sizeQl = cryptoParams->GetSparseKSParamsQ()->GetParams().size();
      const size_t sizeQP = paramsqp->GetParams().size();
-@@ -4449,7 +4626,8 @@ Ciphertext<DCRTPoly> FHECKKSRNS::KeySwitchSparse(Ciphertext<DCRTPoly>& ciphertex
+@@ -4449,7 +4806,8 @@ Ciphertext<DCRTPoly> FHECKKSRNS::KeySwitchSparse(Ciphertext<DCRTPoly>& ciphertex
      const auto& paramsP = cryptoParams->GetSparseKSParamsP();
      const auto& paramsQl = cryptoParams->GetSparseKSParamsQ();
      if (nullptr == paramsP)
@@ -1720,7 +3392,7 @@ index 6d1ff13..ff80a7b 100644
  
      const size_t sizeP = paramsP->GetParams().size();
      const size_t sizeQl = paramsQl->GetParams().size();
-@@ -4504,4 +4682,15 @@ Ciphertext<DCRTPoly> FHECKKSRNS::KeySwitchSparse(Ciphertext<DCRTPoly>& ciphertex
+@@ -4504,4 +4862,15 @@ Ciphertext<DCRTPoly> FHECKKSRNS::KeySwitchSparse(Ciphertext<DCRTPoly>& ciphertex
      return result;
  }
  
@@ -1904,6 +3576,20 @@ index 4ac84b3..bcbb7ab 100644
  }
  
  uint32_t LeveledSHECKKSRNS::FindAutomorphismIndex(uint32_t index, uint32_t m) const {
+diff --git a/src/pke/lib/scheme/ckksrns/ckksrns-parametergeneration.cpp b/src/pke/lib/scheme/ckksrns/ckksrns-parametergeneration.cpp
+index 5a332c9..2f64963 100644
+--- a/src/pke/lib/scheme/ckksrns/ckksrns-parametergeneration.cpp
++++ b/src/pke/lib/scheme/ckksrns/ckksrns-parametergeneration.cpp
+@@ -124,8 +124,7 @@ bool ParameterGenerationCKKSRNS::ParamsGenCKKSRNSInternal(std::shared_ptr<Crypto
+                                AUXMODSIZE;
+     uint32_t n = cyclOrder / 2;
+ 
+-    // GAUSSIAN security constraint
+-    DistributionType distType = (cryptoParamsCKKSRNS->GetSecretKeyDist() == GAUSSIAN) ? HEStd_error : HEStd_ternary;
++    DistributionType distType = StdLatticeParm::GetDistributionType(cryptoParamsCKKSRNS->GetSecretKeyDist(), stdLevel);
+     if (stdLevel != HEStd_NotSet) {
+         uint32_t qBound = firstModSize + (numPrimes - 1) * scalingModSize + extraModSize;
+ 
 diff --git a/src/pke/lib/scheme/gen-cryptocontext-params-validation.cpp b/src/pke/lib/scheme/gen-cryptocontext-params-validation.cpp
 index 8e8c52f..978d0df 100644
 --- a/src/pke/lib/scheme/gen-cryptocontext-params-validation.cpp

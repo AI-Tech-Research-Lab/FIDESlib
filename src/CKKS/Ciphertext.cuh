@@ -591,6 +591,10 @@ class Ciphertext {
      */
     void rotate_hoisted(const std::vector<int>& indexes, std::vector<Ciphertext*> results, bool ext, bool normalize = true);
 
+    /// @brief VRAM a rotate_hoisted(indexes, ..., normalize) of this ciphertext allocates: its keys not on the GPU (the
+    /// fused path holds them all at once), its outputs in the extended basis and the ModUp digits of c1. 0 when no index turns.
+    [[nodiscard]] size_t hoistedRotationRoom(const std::vector<int>& indexes, bool normalize = true);
+
     /**
      * @brief Evaluates a linear weighted sum (mutable version) over `n` ciphertexts.
      *

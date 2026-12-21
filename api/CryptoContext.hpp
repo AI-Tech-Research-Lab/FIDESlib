@@ -252,6 +252,11 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// @brief Load a ciphertext to the devices.
     /// @param ct Ciphertext to load.
     void LoadCiphertext(Ciphertext<DCRTPoly>& ct);
+    /// @brief Load @p ct and make VRAM room, under the budget, for rotating it by @p indices in one hoisted batch: its keys
+    /// not on the GPU, its outputs and its ModUp digits. Idle caches go first, then least recently used ciphertexts.
+    /// Inside the batch only keys and plaintexts can be evicted, so without this a GPU full of ciphertexts overshoots the
+    /// budget by the whole batch. Call it, like LoadCiphertext(), before taking any device pointer.
+    void MakeRoomForRotations(const Ciphertext<DCRTPoly>& ct, const std::vector<int32_t>& indices, bool normalize = true);
     /// @brief Unload a ciphertext from the devices, materializing its host copy.
     /// @param ct Ciphertext to unload.
     void UnloadCiphertext(Ciphertext<DCRTPoly>& ct);
@@ -638,10 +643,11 @@ template <> class CryptoContextImpl<DCRTPoly> {
     /// snapshotted) -- eviction then moves on to the next candidate.
     bool OffloadCiphertextForCache(uint32_t handle);
     /// @brief Evict least-recently-used ciphertexts until the budget is met, never touching
-    /// `protect` or a pinned handle. Called from LoadCiphertext() and nowhere else in the
-    /// operation path: operations hold raw pointers to device ciphertexts across fetches, so
-    /// eviction is only safe before an operation has taken any of them.
-    void EnforceCiphertextBudget(uint32_t protect = 0);
+    /// `protect` or a pinned handle, leaving `room` bytes under the VRAM budget. Called from
+    /// LoadCiphertext() and MakeRoomForRotations() and nowhere else in the operation path:
+    /// operations hold raw pointers to device ciphertexts across fetches, so eviction is only
+    /// safe before an operation has taken any of them.
+    void EnforceCiphertextBudget(uint32_t protect = 0, size_t room = 0);
     /// @brief Set the allocator budget of every device from vram_budget_bytes.
     void ApplyVRAMBudget();
     /// @brief The allocator's reclaimer: evict plaintexts (unless an operation holds them), then rotation keys and

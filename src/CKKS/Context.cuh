@@ -227,6 +227,8 @@ class ContextData {
     void AddRotationKey(int index, KeySwitchingKey&& ksk);
     KeySwitchingKey& GetRotationKey(int index, const KeyHash& keyID);
     KeySwitchingKey& GetRotationKey(int index, const KeyHash& keyID, int slots, int& actual_index);
+    /// @brief The key GetRotationKey(index, keyID, slots, actual_index) would return, without loading it or counting an access.
+    KeySwitchingKey& PeekRotationKey(int index, const KeyHash& keyID, int slots, int& actual_index);
     bool HasRotationKey(int index, const KeyHash& keyID);
     void AddEvalKey(KeySwitchingKey&& ksk);
     KeySwitchingKey& GetEvalKey(const KeyHash& keyID);

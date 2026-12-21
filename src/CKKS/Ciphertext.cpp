@@ -7,6 +7,7 @@
 #include "CKKS/KeySwitchingKey.cuh"
 #include "CKKS/Plaintext.cuh"
 #include "LimbUtils.cuh"
+#include <algorithm>
 #include <chrono>
 #include <complex>
 #include <omp.h>
@@ -1204,6 +1205,24 @@ void Ciphertext::conjugate(const Ciphertext& c) {
     }
 
     this->copyMetadata(c);
+}
+
+size_t Ciphertext::hoistedRotationRoom(const std::vector<int>& indexes, const bool normalize) {
+    size_t keys = 0, key_bytes = 0, outputs = 0;
+    std::set<int> seen;
+    for (const int i : indexes) {
+        if (i == 0)
+            continue;
+        int actual_index;
+        KeySwitchingKey& ksk = cc.PeekRotationKey(normalize ? normalyzeIndex(i) : i, keyID, slots, actual_index);
+        key_bytes = std::max(key_bytes, ksk.limbBytes());
+        if (seen.insert(actual_index).second && !ksk.isResident())
+            keys += ksk.limbBytes();
+        // each output carries the K special limbs of both polynomials until its ModDown
+        outputs += limbBytes() + 2 * static_cast<size_t>(cc.K) * cc.N * sizeof(uint64_t);
+    }
+    // c1's ModUp digits take less than one key (dnum digits of one polynomial against two)
+    return outputs ? keys + outputs + key_bytes : 0;
 }
 
 void Ciphertext::rotate_hoisted(const std::vector<int>& indexes_, std::vector<Ciphertext*> results, const bool ext, const bool normalize) {

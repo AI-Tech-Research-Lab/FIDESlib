@@ -587,16 +587,16 @@ bool CryptoContextImpl<DCRTPoly>::OffloadCiphertextForCache(const uint32_t handl
     return true;
 }
 
-void CryptoContextImpl<DCRTPoly>::EnforceCiphertextBudget(const uint32_t protect) {
-    // bytes a device holds past the VRAM budget, after handing its idle pool memory back to CUDA
+void CryptoContextImpl<DCRTPoly>::EnforceCiphertextBudget(const uint32_t protect, const size_t room) {
+    // bytes a device holds past the VRAM budget less `room`, after handing its idle pool memory back to CUDA
     auto vram_over = [&]() -> size_t {
         size_t over = 0;
         for (const int dev : this->devices) {
             const size_t budget = FIDESlib::GPUbudget(dev);
-            if (budget == SIZE_MAX || FIDESlib::GPUreservedBytes(dev) <= budget)
+            if (budget == SIZE_MAX || FIDESlib::GPUreservedBytes(dev) + room <= budget)
                 continue;
             FIDESlib::GPUreleaseIdle(dev);
-            const size_t now = FIDESlib::GPUreservedBytes(dev);
+            const size_t now = FIDESlib::GPUreservedBytes(dev) + room;
             over = std::max(over, now > budget ? now - budget : 0);
         }
         return over;
@@ -817,6 +817,25 @@ void CryptoContextImpl<DCRTPoly>::LoadCiphertext(Ciphertext<DCRTPoly>& ct) {
     ct->original_level = this->multiplicative_depth - ct->GetLevel();
 
     this->EnforceCiphertextBudget(handle);
+}
+
+void CryptoContextImpl<DCRTPoly>::MakeRoomForRotations(const Ciphertext<DCRTPoly>& ct, const std::vector<int32_t>& indices, const bool normalize) {
+    FIDESlib::CudaNvtxRange r("API" + std::string{ sc::current().function_name() });
+    if (this->devices.empty())
+        return;
+    this->LoadCiphertext(const_cast<Ciphertext<DCRTPoly>&>(ct));
+    if (std::none_of(this->devices.begin(), this->devices.end(), [](const int dev) { return FIDESlib::GPUbudget(dev) != SIZE_MAX; }))
+        return;
+    auto ct_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct->gpu));
+    const std::vector<int> turns(indices.begin(), indices.end());
+    const size_t room = ct_gpu->hoistedRotationRoom(turns, normalize);
+    if (room == 0)
+        return;
+    // keys, bootstrap matrices and plaintexts by their own eviction order first, ciphertexts only for what they cannot give
+    for (const int dev : this->devices)
+        FIDESlib::GPUmakeRoom(dev, room);
+    // making room may have sent some of this batch's own keys to the host: count them again
+    this->EnforceCiphertextBudget(ct->gpu, ct_gpu->hoistedRotationRoom(turns, normalize));
 }
 
 void CryptoContextImpl<DCRTPoly>::OffloadCiphertext(uint32_t handle) {
@@ -2855,7 +2874,7 @@ CryptoContextImpl<DCRTPoly>::EvalFastRotation(const Ciphertext<DCRTPoly>& ct, co
     }
 
     // GPU path.
-    this->LoadCiphertext(const_cast<Ciphertext<DCRTPoly>&>(ct));
+    this->MakeRoomForRotations(ct, indices);
 
     auto ct_gpu = std::static_pointer_cast<FIDESlib::CKKS::Ciphertext>(this->GetDeviceCiphertext(ct->gpu));
 

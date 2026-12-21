@@ -1431,6 +1431,13 @@ KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID) {
 }
 
 KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID, int slots, int& actual_index) {
+    PeekRotationKey(index, keyID, slots, actual_index);
+    KeySwitchingKey& ksk = precom.keys.at(keyID).ensureResident(actual_index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
+    scheduleAccess(static_cast<uint64_t>(actual_index));
+    return ksk;
+}
+
+KeySwitchingKey& ContextData::PeekRotationKey(int index, const KeyHash& keyID, int slots, int& actual_index) {
     if (index != 2 * N - 1) {
         // Handle conjugate key independently
         index = index % (N / 2);
@@ -1459,9 +1466,7 @@ KeySwitchingKey& ContextData::GetRotationKey(int index, const KeyHash& keyID, in
     }
 
     actual_index = index;
-    KeySwitchingKey& ksk = precom.keys.at(keyID).ensureResident(index, rotation_key_cache_bytes, rotation_key_eviction_hold == 0);
-    scheduleAccess(static_cast<uint64_t>(index));
-    return ksk;
+    return precom.keys.at(keyID).rot_keys.at(index);
 }
 
 void ContextData::AddRotationKey(int index, KeySwitchingKey&& ksk) {
